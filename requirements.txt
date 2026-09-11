@@ -2,3 +2,6 @@ litellm
 pyyaml
 pandas
 python-dotenv
+pymupdf
+qdrant-client
+fastembed

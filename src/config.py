@@ -34,3 +34,10 @@ def get_reviewer_for(cfg, responder_model):
 
 def get_judge(cfg):
     return resolve(cfg["judge"], cfg.get("defaults", {}))
+
+
+def get_rag(cfg):
+    rag = cfg.get("rag")
+    if not rag or not rag.get("enabled", True):
+        return None
+    return rag

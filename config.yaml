@@ -26,3 +26,14 @@ run:
   raw_path: outputs/raw.jsonl
   graded_path: outputs/graded.csv
   similarity_threshold: 0.5
+
+rag:
+  enabled: true
+  pdf: guidelines.pdf
+  collection: esc-guidelines
+  chunk_size: 2000
+  overlap: 200
+  embedder: fastembed
+  embedding_model: sentence-transformers/all-MiniLM-L6-v2
+  qdrant_path: ./qdrant_data
+  top_k: 5
