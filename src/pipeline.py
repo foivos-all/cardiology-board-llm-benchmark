@@ -2,6 +2,7 @@ import argparse
 import csv
 import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -92,9 +93,13 @@ def main():
                     print(f"RAG retrieve failed for {q['id']}, continuing without context: {e}")
             context = format_context(hits) if hits else ""
 
+            t0 = time.perf_counter()
             draft = ask(responder, prompts.responder_messages(q["question"], context))
+            t1 = time.perf_counter()
             revised = ask(reviewer, prompts.reviewer_messages(q["question"], draft, context))
+            t2 = time.perf_counter()
             judge_text = ask(judge_cfg, prompts.judge_messages(q["question"], q["reference_answer"], revised), json_mode=True)
+            t3 = time.perf_counter()
             score, rationale = parse_judge(judge_text)
             print(f"{q['id']} {responder['model'].rsplit('/', 1)[-1]}: {score:.2f}")
 
@@ -113,6 +118,10 @@ def main():
                 "correct": int(score >= threshold),
                 "rag_enabled": int(bool(hits)),
                 "context": context,
+                "latency_responder_s": round(t1 - t0, 2),
+                "latency_reviewer_s": round(t2 - t1, 2),
+                "latency_judge_s": round(t3 - t2, 2),
+                "latency_total_s": round(t3 - t0, 2),
             }
         except Exception as e:
             print(f"FAILED {q['id']} {responder['model']}: {e}")
@@ -131,11 +140,17 @@ def main():
                 "correct": 0,
                 "rag_enabled": 0,
                 "context": "",
+                "latency_responder_s": -1.0,
+                "latency_reviewer_s": -1.0,
+                "latency_judge_s": -1.0,
+                "latency_total_s": -1.0,
             }
 
     tasks = [(q, r) for q in questions for r in responders]
+    t_start = time.perf_counter()
     with ThreadPoolExecutor(max_workers=8) as ex:
         graded_rows = list(ex.map(lambda t: work(*t), tasks))
+    wall = time.perf_counter() - t_start
 
     with open(run["raw_path"], "w", encoding="utf-8") as raw_file:
         for rec in graded_rows:
@@ -148,6 +163,16 @@ def main():
         w = csv.DictWriter(f, fieldnames=list(graded_rows[0].keys()))
         w.writeheader()
         w.writerows(graded_rows)
+
+    failed = sum(1 for r in graded_rows if r["score"] < 0)
+    print(f"\n{len(graded_rows)} records ({failed} failed) in {wall/60:.1f} min")
+    by_model = {}
+    for r in graded_rows:
+        if r["latency_total_s"] >= 0:
+            by_model.setdefault(r["responder"], []).append(r["latency_total_s"])
+    for model, lats in sorted(by_model.items()):
+        lats.sort()
+        print(f"  {model.rsplit('/', 1)[-1]:24s} median {lats[len(lats)//2]:5.1f}s  max {max(lats):5.1f}s")
 
 
 if __name__ == "__main__":
