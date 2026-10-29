@@ -2,6 +2,7 @@ import argparse
 import csv
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -14,11 +15,11 @@ from retrieval import Retriever, format_context
 load_dotenv()
 
 
-def ask(model_cfg, messages, json_mode=False):
+def ask(model_cfg, messages, json_mode=False, _retry=True):
+    kwargs = {}
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
     try:
-        kwargs = {}
-        if json_mode:
-            kwargs["response_format"] = {"type": "json_object"}
         resp = litellm.completion(
             model=model_cfg["model"],
             messages=messages,
@@ -26,11 +27,16 @@ def ask(model_cfg, messages, json_mode=False):
             max_tokens=model_cfg["max_tokens"],
             **kwargs,
         )
-        return resp.choices[0].message.content.strip()
     except Exception as e:
-        if json_mode and ("response_format" in str(e) or "UnsupportedParams" in type(e).__name__):
-            return ask(model_cfg, messages, json_mode=False)
+        if json_mode and _retry and ("response_format" in str(e) or "UnsupportedParams" in type(e).__name__):
+            return ask(model_cfg, messages, json_mode=False, _retry=False)
         raise
+    content = resp.choices[0].message.content
+    if content is None and _retry:
+        return ask({**model_cfg, "max_tokens": model_cfg["max_tokens"] * 4}, messages, json_mode, _retry=False)
+    if content is None:
+        raise RuntimeError(f"Empty response from {model_cfg['model']} even at {model_cfg['max_tokens']} tokens")
+    return content.strip()
 
 
 def parse_judge(text):
@@ -75,27 +81,24 @@ def main():
     Path(run["raw_path"]).parent.mkdir(parents=True, exist_ok=True)
     Path(run["graded_path"]).parent.mkdir(parents=True, exist_ok=True)
 
-    raw_file = open(run["raw_path"], "w", encoding="utf-8")
-    graded_rows = []
-
-    for q in questions:
-        hits = []
-        if retriever:
-            try:
-                hits = retriever.retrieve(q["question"])
-            except Exception as e:
-                print(f"RAG retrieve failed for {q['id']}, continuing without context: {e}")
-                hits = []
-        context = format_context(hits) if hits else ""
-        for responder in responders:
+    def work(q, responder):
+        try:
             reviewer = cfgmod.get_reviewer_for(cfg, responder["model"])
+            hits = []
+            if retriever:
+                try:
+                    hits = retriever.retrieve(q["question"])
+                except Exception as e:
+                    print(f"RAG retrieve failed for {q['id']}, continuing without context: {e}")
+            context = format_context(hits) if hits else ""
 
             draft = ask(responder, prompts.responder_messages(q["question"], context))
             revised = ask(reviewer, prompts.reviewer_messages(q["question"], draft, context))
             judge_text = ask(judge_cfg, prompts.judge_messages(q["question"], q["reference_answer"], revised), json_mode=True)
             score, rationale = parse_judge(judge_text)
+            print(f"{q['id']} {responder['model'].rsplit('/', 1)[-1]}: {score:.2f}")
 
-            record = {
+            return {
                 "id": q["id"],
                 "category": q.get("category", ""),
                 "question": q["question"],
@@ -111,10 +114,33 @@ def main():
                 "rag_enabled": int(bool(hits)),
                 "context": context,
             }
-            raw_file.write(json.dumps(record, ensure_ascii=False) + "\n")
-            graded_rows.append(record)
+        except Exception as e:
+            print(f"FAILED {q['id']} {responder['model']}: {e}")
+            return {
+                "id": q["id"],
+                "category": q.get("category", ""),
+                "question": q["question"],
+                "reference_answer": q["reference_answer"],
+                "responder": responder["model"],
+                "reviewer": "",
+                "judge": judge_cfg["model"],
+                "draft": "",
+                "final": "",
+                "score": -1.0,
+                "rationale": f"ERROR: {e}",
+                "correct": 0,
+                "rag_enabled": 0,
+                "context": "",
+            }
 
-    raw_file.close()
+    tasks = [(q, r) for q in questions for r in responders]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        graded_rows = list(ex.map(lambda t: work(*t), tasks))
+
+    with open(run["raw_path"], "w", encoding="utf-8") as raw_file:
+        for rec in graded_rows:
+            raw_file.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
     if retriever:
         retriever.close()
 
