@@ -3,7 +3,7 @@ import csv
 import json
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -57,6 +57,13 @@ def load_questions(path):
         return list(csv.DictReader(f))
 
 
+def load_done(path):
+    if not Path(path).exists():
+        return []
+    with open(path, newline="", encoding="utf-8") as f:
+        return [r for r in csv.DictReader(f) if r.get("latency_total_s") and float(r["latency_total_s"]) >= 0]
+
+
 def load_mcq(path, limit=None):
     with open(path, encoding="utf-8") as f:
         qs = [q for q in json.load(f) if q["usable"]]
@@ -74,6 +81,7 @@ def main():
     ap.add_argument("--mode", choices=["esc", "mcq"], default="esc")
     ap.add_argument("--no-rag", action="store_true")
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--resume", action="store_true", help="skip tasks already successfully graded in the output file")
     args = ap.parse_args()
 
     cfg = cfgmod.load(args.config)
@@ -100,6 +108,12 @@ def main():
 
     Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
     Path(graded_path).parent.mkdir(parents=True, exist_ok=True)
+
+    done = set()
+    if args.resume:
+        done = {(r["id"], r["responder"]) for r in load_done(graded_path)}
+        if done:
+            print(f"resume: {len(done)} completed results found, skipping them")
 
     def get_context(question):
         if not retriever:
@@ -211,42 +225,57 @@ def main():
             }
 
     work = work_mcq if args.mode == "mcq" else work_esc
-    tasks = [(q, r) for q in questions for r in responders]
-    print(f"{args.mode}: {len(questions)} questions x {len(responders)} models = {len(tasks)} calls")
-    t_start = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        graded_rows = list(ex.map(lambda t: work(*t), tasks))
-    wall = time.perf_counter() - t_start
+    tasks = [(q, r) for q in questions for r in responders if (q["id"], r["model"]) not in done]
+    print(f"{args.mode}: {len(questions)} questions x {len(responders)} models = {len(tasks)} calls to run")
 
-    with open(raw_path, "w", encoding="utf-8") as raw_file:
-        for rec in graded_rows:
-            raw_file.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    import threading
+
+    lock = threading.Lock()
+    fresh_rows = []
+    fieldnames = None
+
+    t_start = time.perf_counter()
+    raw_mode = "a" if args.resume else "w"
+    with ThreadPoolExecutor(max_workers=8) as ex, open(raw_path, raw_mode, encoding="utf-8") as raw_file, open(
+        graded_path, raw_mode, newline="", encoding="utf-8"
+    ) as graded_file:
+        w = None
+        futures = [ex.submit(work, q, r) for q, r in tasks]
+        for fut in as_completed(futures):
+            rec = fut.result()
+            with lock:
+                if w is None:
+                    w = csv.DictWriter(graded_file, fieldnames=list(rec.keys()))
+                    if graded_file.tell() == 0:
+                        w.writeheader()
+                raw_file.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                raw_file.flush()
+                w.writerow(rec)
+                graded_file.flush()
+                fresh_rows.append(rec)
+    wall = time.perf_counter() - t_start
 
     if retriever:
         retriever.close()
 
-    with open(graded_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(graded_rows[0].keys()))
-        w.writeheader()
-        w.writerows(graded_rows)
-
-    failed = sum(1 for r in graded_rows if r["latency_total_s"] < 0)
-    print(f"\n{len(graded_rows)} records ({failed} failed) in {wall/60:.1f} min")
+    all_rows = load_done(graded_path) if args.resume else fresh_rows
+    failed = sum(1 for r in fresh_rows if float(r["latency_total_s"]) < 0)
+    print(f"\n{len(fresh_rows)} new records ({failed} failed) in {wall/60:.1f} min; {len(all_rows)} total on disk")
     if args.mode == "mcq":
         by_model = {}
-        for r in graded_rows:
+        for r in all_rows:
             by_model.setdefault(r["responder"], []).append(r)
-        print(f"{'model':28s} {'acc':>6s} {'median s':>9s}")
+        print(f"{'model':28s} {'acc':>6s} {'n':>5s} {'median s':>9s}")
         for model, rows in sorted(by_model.items()):
-            ok = [r for r in rows if r["correct"] == 1]
-            lats = sorted(r["latency_total_s"] for r in rows if r["latency_total_s"] >= 0)
+            ok = sum(1 for r in rows if r["correct"] in ("1", 1))
+            lats = sorted(float(r["latency_total_s"]) for r in rows if float(r["latency_total_s"]) >= 0)
             med = lats[len(lats) // 2] if lats else 0
-            print(f"  {model.rsplit('/', 1)[-1]:26s} {len(ok)/len(rows):6.1%} {med:8.1f}s")
+            print(f"  {model.rsplit('/', 1)[-1]:26s} {ok/len(rows):6.1%} {len(rows):5d} {med:8.1f}s")
     else:
         by_model = {}
-        for r in graded_rows:
-            if r["latency_total_s"] >= 0:
-                by_model.setdefault(r["responder"], []).append(r["latency_total_s"])
+        for r in all_rows:
+            if float(r["latency_total_s"]) >= 0:
+                by_model.setdefault(r["responder"], []).append(float(r["latency_total_s"]))
         for model, lats in sorted(by_model.items()):
             lats.sort()
             print(f"  {model.rsplit('/', 1)[-1]:24s} median {lats[len(lats)//2]:5.1f}s  max {max(lats):5.1f}s")
