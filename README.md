@@ -28,7 +28,7 @@ pip install -r requirements.txt
 copy .env.example .env        # Windows (use `cp` on macOS/Linux)
 ```
 
-Add your `OPENROUTER_API_KEY` to `.env` (never commit it).
+Add your `OPENROUTER_API_KEY` to `.env` (never commit it). OpenRouter is prepaid: buy credits at openrouter.ai/settings/credits (a card on file alone is not enough) and consider a per-key spending cap at openrouter.ai/settings/keys.
 
 ## Run
 
@@ -48,7 +48,15 @@ Zero-shot run (8 models, letter answers, exact-match grading, ~1.5-2 h, ~$15):
 python src/pipeline.py --mode mcq
 ```
 
-Outputs `outputs/mcq_raw.jsonl` + `outputs/mcq_graded.csv`, prints per-model accuracy and latency. Use `--limit N` for a quick smoke test.
+Outputs `outputs/mcq_raw.jsonl` + `outputs/mcq_graded.csv` incrementally (each result is flushed to disk as it completes), and prints per-model accuracy and latency. Use `--limit N` for a quick smoke test.
+
+If a run is interrupted (out of credits, Ctrl+C, network), top up and continue without re-paying for completed calls:
+
+```
+python src/pipeline.py --mode mcq --resume
+```
+
+`--resume` skips (question, model) pairs that already succeeded in the output file and retries the rest. Without it, the output files are overwritten.
 
 ### ESC pilot (38 open-ended questions)
 
