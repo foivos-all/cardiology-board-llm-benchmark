@@ -22,7 +22,7 @@ pip install -r requirements.txt
 copy .env.example .env
 ```
 
-Add API keys to `.env` (never commit it). Set model names in `config.yaml` accordingly.
+Add your `OPENROUTER_API_KEY` to `.env` (never commit it).
 
 ## Run everything
 
@@ -56,7 +56,9 @@ Each entry in `responders`, `reviewers`, `judge` is an object with `model`, `tem
 
 `rag.enabled: true` injects top-5 retrieved chunks into responder and reviewer prompts. `--no-rag` or removing the `rag` block runs plain zero-shot.
 
-Fill-ins in `config.yaml`: responder/reviewer/judge `model` strings (LiteLLM format, e.g. `gemini/gemini-3.5-flash-lite`), `rag.pdf` (path to the guidelines file), `rag.collection` (must match the `--collection` used at index time). Qdrant always runs local from `rag.qdrant_path`, no server needed.
+Fill-ins in `config.yaml`: `rag.pdf` (path to the guidelines file), `rag.collection` (must match the `--collection` used at index time). Qdrant always runs local from `rag.qdrant_path`, no server needed.
+
+All models are served through OpenRouter (one `OPENROUTER_API_KEY` in `.env`, LiteLLM `openrouter/` prefix): claude-opus-5.5, claude-sonnet-5.5, claude-haiku-5.5, gpt-6.1-sol, gpt-6.1-terra, gpt-6-luna, gemini-3.8-flash, gemini-3.5-flash-lite. Reasoning models (opus-5.5, sonnet-5.5, gpt-6.1-terra, gemini-3.8-flash) need `max_tokens >= 512` — defaults already sets 1024.
 
 ## Flow
 
@@ -70,7 +72,7 @@ Fill-ins in `config.yaml`: responder/reviewer/judge `model` strings (LiteLLM for
 - [x] Wire RAG retrieval into responder/reviewer prompts
 - [x] End-to-end smoke test (single-model, structured judge output)
 - [ ] Download guidelines.pdf and build the real esc-guidelines index (current index is questions.pdf placeholder only, leaks answers)
-- [ ] Finalize model list (config still names paid GPT/Claude)
+- [x] Finalize model list (8 OpenRouter models, all verified with a 1-question sweep)
 - [ ] Full 38-question run
 - [ ] Iterate on responder, reviewer, judge prompts
 - [ ] Add retries, caching, and failure logging
