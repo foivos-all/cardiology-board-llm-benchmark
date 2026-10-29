@@ -38,6 +38,9 @@ run:
   raw_path: outputs/raw.jsonl
   graded_path: outputs/graded.csv
   similarity_threshold: 0.5
+  mcq_path: mcq.json
+  mcq_raw_path: outputs/mcq_raw.jsonl
+  mcq_graded_path: outputs/mcq_graded.csv
 
 rag:
   enabled: false

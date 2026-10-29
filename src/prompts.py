@@ -8,6 +8,17 @@ def responder_messages(question, context=""):
     ]
 
 
+def mcq_messages(question, options, context=""):
+    opts = "\n".join(f"{k}.{v}" for k, v in sorted(options.items()))
+    user = f"Question:\n{question}\n\nOptions:\n{opts}\n\nReply with only the letter of the correct option."
+    if context:
+        user = f"Question:\n{question}\n\nOptions:\n{opts}\n\nGuideline context:\n{context}\n\nReply with only the letter of the correct option, grounded in the guideline context above."
+    return [
+        {"role": "system", "content": "You are a cardiology board exam assistant. Answer multiple-choice questions with a single letter."},
+        {"role": "user", "content": user},
+    ]
+
+
 def reviewer_messages(question, draft, context=""):
     user = f"Question:\n{question}\n\nDraft answer:\n{draft}\n\nFirst critique the draft, then provide your revised answer."
     if context:

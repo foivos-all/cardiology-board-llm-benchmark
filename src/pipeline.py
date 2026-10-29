@@ -57,17 +57,28 @@ def load_questions(path):
         return list(csv.DictReader(f))
 
 
+def load_mcq(path, limit=None):
+    with open(path, encoding="utf-8") as f:
+        qs = [q for q in json.load(f) if q["usable"]]
+    return qs[:limit] if limit else qs
+
+
+def extract_letter(text):
+    m = re.search(r"\b([A-E])\b", text.upper())
+    return m.group(1) if m else "?"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config.yaml")
+    ap.add_argument("--mode", choices=["esc", "mcq"], default="esc")
     ap.add_argument("--no-rag", action="store_true")
+    ap.add_argument("--limit", type=int, default=None)
     args = ap.parse_args()
 
     cfg = cfgmod.load(args.config)
     responders = cfgmod.get_responders(cfg)
-    judge_cfg = cfgmod.get_judge(cfg)
     run = cfg["run"]
-    threshold = run.get("similarity_threshold", 0.5)
 
     rag_cfg = None if args.no_rag else cfgmod.get_rag(cfg)
     retriever = None
@@ -78,20 +89,32 @@ def main():
             print(f"RAG unavailable, continuing without context: {e}")
             retriever = None
 
-    questions = load_questions(run["questions_path"])
-    Path(run["raw_path"]).parent.mkdir(parents=True, exist_ok=True)
-    Path(run["graded_path"]).parent.mkdir(parents=True, exist_ok=True)
+    if args.mode == "mcq":
+        questions = load_mcq(run["mcq_path"], args.limit)
+        raw_path, graded_path = run["mcq_raw_path"], run["mcq_graded_path"]
+    else:
+        questions = load_questions(run["questions_path"])
+        if args.limit:
+            questions = questions[: args.limit]
+        raw_path, graded_path = run["raw_path"], run["graded_path"]
 
-    def work(q, responder):
+    Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(graded_path).parent.mkdir(parents=True, exist_ok=True)
+
+    def get_context(question):
+        if not retriever:
+            return ""
+        try:
+            return format_context(retriever.retrieve(question))
+        except Exception as e:
+            print(f"RAG retrieve failed for {question[:40]}..., continuing without context: {e}")
+            return ""
+
+    def work_esc(q, responder):
         try:
             reviewer = cfgmod.get_reviewer_for(cfg, responder["model"])
-            hits = []
-            if retriever:
-                try:
-                    hits = retriever.retrieve(q["question"])
-                except Exception as e:
-                    print(f"RAG retrieve failed for {q['id']}, continuing without context: {e}")
-            context = format_context(hits) if hits else ""
+            context = get_context(q["question"])
+            judge_cfg = cfgmod.get_judge(cfg)
 
             t0 = time.perf_counter()
             draft = ask(responder, prompts.responder_messages(q["question"], context))
@@ -115,8 +138,8 @@ def main():
                 "final": revised,
                 "score": score,
                 "rationale": rationale,
-                "correct": int(score >= threshold),
-                "rag_enabled": int(bool(hits)),
+                "correct": int(score >= run.get("similarity_threshold", 0.5)),
+                "rag_enabled": int(bool(context)),
                 "context": context,
                 "latency_responder_s": round(t1 - t0, 2),
                 "latency_reviewer_s": round(t2 - t1, 2),
@@ -132,7 +155,7 @@ def main():
                 "reference_answer": q["reference_answer"],
                 "responder": responder["model"],
                 "reviewer": "",
-                "judge": judge_cfg["model"],
+                "judge": "",
                 "draft": "",
                 "final": "",
                 "score": -1.0,
@@ -146,33 +169,87 @@ def main():
                 "latency_total_s": -1.0,
             }
 
+    def work_mcq(q, responder):
+        try:
+            context = get_context(q["question"])
+            t0 = time.perf_counter()
+            reply = ask(responder, prompts.mcq_messages(q["question"], q["options"], context))
+            t1 = time.perf_counter()
+            pred = extract_letter(reply)
+            correct = int(pred == q["answer"])
+            print(f"{q['id']} {responder['model'].rsplit('/', 1)[-1]}: {pred} ({'+' if correct else '-'})")
+
+            return {
+                "id": q["id"],
+                "bank": q["bank"],
+                "module": q["module"],
+                "question": q["question"],
+                "answer": q["answer"],
+                "responder": responder["model"],
+                "reply": reply,
+                "pred": pred,
+                "correct": correct,
+                "rag_enabled": int(bool(context)),
+                "context": context,
+                "latency_total_s": round(t1 - t0, 2),
+            }
+        except Exception as e:
+            print(f"FAILED {q['id']} {responder['model']}: {e}")
+            return {
+                "id": q["id"],
+                "bank": q["bank"],
+                "module": q["module"],
+                "question": q["question"],
+                "answer": q["answer"],
+                "responder": responder["model"],
+                "reply": "",
+                "pred": "?",
+                "correct": 0,
+                "rag_enabled": 0,
+                "context": "",
+                "latency_total_s": -1.0,
+            }
+
+    work = work_mcq if args.mode == "mcq" else work_esc
     tasks = [(q, r) for q in questions for r in responders]
+    print(f"{args.mode}: {len(questions)} questions x {len(responders)} models = {len(tasks)} calls")
     t_start = time.perf_counter()
     with ThreadPoolExecutor(max_workers=8) as ex:
         graded_rows = list(ex.map(lambda t: work(*t), tasks))
     wall = time.perf_counter() - t_start
 
-    with open(run["raw_path"], "w", encoding="utf-8") as raw_file:
+    with open(raw_path, "w", encoding="utf-8") as raw_file:
         for rec in graded_rows:
             raw_file.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     if retriever:
         retriever.close()
 
-    with open(run["graded_path"], "w", newline="", encoding="utf-8") as f:
+    with open(graded_path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(graded_rows[0].keys()))
         w.writeheader()
         w.writerows(graded_rows)
 
-    failed = sum(1 for r in graded_rows if r["score"] < 0)
+    failed = sum(1 for r in graded_rows if r["latency_total_s"] < 0)
     print(f"\n{len(graded_rows)} records ({failed} failed) in {wall/60:.1f} min")
-    by_model = {}
-    for r in graded_rows:
-        if r["latency_total_s"] >= 0:
-            by_model.setdefault(r["responder"], []).append(r["latency_total_s"])
-    for model, lats in sorted(by_model.items()):
-        lats.sort()
-        print(f"  {model.rsplit('/', 1)[-1]:24s} median {lats[len(lats)//2]:5.1f}s  max {max(lats):5.1f}s")
+    if args.mode == "mcq":
+        by_model = {}
+        for r in graded_rows:
+            by_model.setdefault(r["responder"], []).append(r)
+        print(f"{'model':28s} {'acc':>6s} {'median s':>9s}")
+        for model, rows in sorted(by_model.items()):
+            ok = [r for r in rows if r["correct"] == 1]
+            lats = sorted(r["latency_total_s"] for r in rows if r["latency_total_s"] >= 0)
+            med = lats[len(lats) // 2] if lats else 0
+            print(f"  {model.rsplit('/', 1)[-1]:26s} {len(ok)/len(rows):6.1%} {med:8.1f}s")
+    else:
+        by_model = {}
+        for r in graded_rows:
+            if r["latency_total_s"] >= 0:
+                by_model.setdefault(r["responder"], []).append(r["latency_total_s"])
+        for model, lats in sorted(by_model.items()):
+            lats.sort()
+            print(f"  {model.rsplit('/', 1)[-1]:24s} median {lats[len(lats)//2]:5.1f}s  max {max(lats):5.1f}s")
 
 
 if __name__ == "__main__":
