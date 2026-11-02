@@ -34,3 +34,36 @@ def judge_messages(question, reference, final):
         {"role": "system", "content": "You are a strict medical answer judge. Return ONLY raw JSON with keys: score, rationale. Score is 0.0 to 1.0. No code fences, no extra text."},
         {"role": "user", "content": f"Question:\n{question}\n\nExpected answer:\n{reference}\n\nActual answer:\n{final}\n\nSimilarity - determine if the actual output has a similar core recommendation to the expected output. Ignore structural differences and details of other options. Return JSON like {{\"score\": 0.9, \"rationale\": \"...\"}}"},
     ]
+
+
+def reviewer_mcq_messages(question, options, draft):
+    opts = "\n".join(f"{k}. {v}" for k, v in sorted(options.items()))
+    user = (
+        f"Question:\n{question}\n\nOptions:\n{opts}\n\n"
+        f"Proposed answer:\n{draft}\n\n"
+        "Critique the proposed answer. If it is correct, say so briefly; if not, explain the error. "
+        "Then give your own final answer in exactly this format on the last two lines:\n"
+        "Answer: <letter>\nRationale: <one sentence>"
+    )
+    return [
+        {"role": "system", "content": "You are a cardiology board exam reviewer. Be concise."},
+        {"role": "user", "content": user},
+    ]
+
+
+def judge_mcq_messages(question, options, reviews):
+    opts = "\n".join(f"{k}. {v}" for k, v in sorted(options.items()))
+    body = "\n\n".join(
+        f"Review {i + 1}: Answer {r['letter']}\nRationale: {r['rationale'] or 'none given'}"
+        for i, r in enumerate(reviews)
+    )
+    user = (
+        f"Question:\n{question}\n\nOptions:\n{opts}\n\n"
+        f"{len(reviews)} independent reviews follow.\n\n{body}\n\n"
+        "Decide which option is correct. Reply in exactly this format:\n"
+        "Answer: <letter>\nRationale: <one sentence>"
+    )
+    return [
+        {"role": "system", "content": "You are a cardiology board exam adjudicator. Weigh the reviews and answer the question yourself."},
+        {"role": "user", "content": user},
+    ]

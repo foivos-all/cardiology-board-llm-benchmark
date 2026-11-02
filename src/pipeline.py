@@ -13,10 +13,10 @@ import config as cfgmod
 import prompts
 from retrieval import Retriever, format_context
 
-load_dotenv()
+load_dotenv(override=True)
 
 
-def ask(model_cfg, messages, json_mode=False, _retry=True):
+def ask(model_cfg, messages, json_mode=False, _retry=True, _credit_tries=5):
     kwargs = {}
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
@@ -26,11 +26,18 @@ def ask(model_cfg, messages, json_mode=False, _retry=True):
             messages=messages,
             temperature=model_cfg["temperature"],
             max_tokens=model_cfg["max_tokens"],
+            timeout=120,
             **kwargs,
         )
     except Exception as e:
         if json_mode and _retry and ("response_format" in str(e) or "UnsupportedParams" in type(e).__name__):
-            return ask(model_cfg, messages, json_mode=False, _retry=False)
+            return ask(model_cfg, messages, json_mode=False, _retry=False, _credit_tries=_credit_tries)
+        if "402" in str(e) or "credits" in str(e):
+            if _credit_tries > 0:
+                wait = min(2 ** (6 - _credit_tries), 30)
+                print(f"402 credit/settle error, retrying in {wait}s ({_credit_tries} left): {str(e)[:120]}")
+                time.sleep(wait)
+                return ask(model_cfg, messages, json_mode, _retry, _credit_tries - 1)
         raise
     content = resp.choices[0].message.content
     if content is None and _retry:
@@ -57,6 +64,111 @@ def load_questions(path):
         return list(csv.DictReader(f))
 
 
+def parse_answer_rationale(text):
+    letter = extract_letter(text)
+    m = re.search(r"rationale\s*:\s*(.+)", text, re.I | re.S)
+    rationale = re.sub(r"\s+", " ", m.group(1)).strip()[:300] if m else ""
+    return letter, rationale
+
+
+def load_drafts(path):
+    latest = {}
+    for r in load_done(path):
+        latest[(r["id"], r["responder"])] = r
+    drafts = {}
+    for (qid, model), r in latest.items():
+        drafts.setdefault(qid, {})[model] = r.get("reply", "")
+    return drafts
+
+
+def run_council(cfg, questions, run, args):
+    responders = cfgmod.get_responders(cfg)
+    judge_cfg = cfgmod.get_judge(cfg)
+    drafts = load_drafts(run["mcq_graded_path"])
+    out_path = Path(run.get("mcq_council_path", "outputs/mcq_council.csv"))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    done = set()
+    if args.resume and out_path.exists():
+        done = {
+            r["id"]
+            for r in csv.DictReader(open(out_path, newline="", encoding="utf-8"))
+            if r.get("latency_total_s") and float(r["latency_total_s"]) >= 0
+        }
+
+    missing = [q["id"] for q in questions if q["id"] not in drafts]
+    todo = [q for q in questions if q["id"] in drafts and q["id"] not in done]
+    print(f"council: {len(todo)} questions to run, {len(done)} already done, {len(missing)} missing drafts")
+
+    def work(q):
+        t0 = time.perf_counter()
+        reviews, revised, raw_reviews = [], {}, []
+        for r in responders:
+            draft = drafts[q["id"]].get(r["model"], "")
+            if not draft:
+                continue
+            reviewer = cfgmod.get_reviewer_for(cfg, r["model"])
+            text = ask(reviewer, prompts.reviewer_mcq_messages(q["question"], q["options"], draft))
+            letter, rationale = parse_answer_rationale(text)
+            revised[r["model"].rsplit("/", 1)[-1]] = letter
+            reviews.append({"letter": letter, "rationale": rationale, "model": r["model"]})
+            raw_reviews.append(
+                {
+                    "letter": extract_letter(draft),
+                    "rationale": re.sub(r"\s+", " ", draft).strip()[:300],
+                    "model": r["model"],
+                }
+            )
+        jtext = ask(judge_cfg, prompts.judge_mcq_messages(q["question"], q["options"], reviews))
+        jpred, jrat = parse_answer_rationale(jtext)
+        ctext = ask(judge_cfg, prompts.judge_mcq_messages(q["question"], q["options"], raw_reviews))
+        cpred, _ = parse_answer_rationale(ctext)
+        t1 = time.perf_counter()
+        print(f"{q['id']}: council={jpred} raw={cpred} key={q['answer']}")
+        return {
+            "id": q["id"],
+            "bank": q["bank"],
+            "module": q["module"],
+            "answer": q["answer"],
+            "judge_pred": jpred,
+            "judge_correct": int(jpred == q["answer"]),
+            "judge_raw_pred": cpred,
+            "judge_raw_correct": int(cpred == q["answer"]),
+            "revised": json.dumps(revised, ensure_ascii=False),
+            "reviews": json.dumps(
+                [{"model": r["model"].rsplit("/", 1)[-1], "letter": r["letter"], "rationale": r["rationale"]} for r in reviews],
+                ensure_ascii=False,
+            ),
+            "judge_rationale": jrat,
+            "judge_model": judge_cfg["model"],
+            "latency_total_s": round(t1 - t0, 2),
+        }
+
+    import threading
+
+    lock = threading.Lock()
+    mode = "a" if args.resume else "w"
+    with ThreadPoolExecutor(max_workers=8) as ex, open(out_path, mode, newline="", encoding="utf-8") as f:
+        w = None
+        futures = [ex.submit(work, q) for q in todo]
+        for fut in as_completed(futures):
+            rec = fut.result()
+            with lock:
+                if w is None:
+                    w = csv.DictWriter(f, fieldnames=list(rec.keys()))
+                    if f.tell() == 0:
+                        w.writeheader()
+                w.writerow(rec)
+                f.flush()
+
+    rows = [r for r in csv.DictReader(open(out_path, newline="", encoding="utf-8")) if float(r["latency_total_s"]) >= 0]
+    if rows:
+        acc = sum(int(r["judge_correct"]) for r in rows) / len(rows)
+        racc = sum(int(r["judge_raw_correct"]) for r in rows) / len(rows)
+        print(f"\ncouncil n={len(rows)} acc={acc:.1%}  (judge without review: {racc:.1%})")
+        print(f"wrote {out_path}")
+
+
 def load_done(path):
     if not Path(path).exists():
         return []
@@ -71,17 +183,36 @@ def load_mcq(path, limit=None):
 
 
 def extract_letter(text):
-    m = re.search(r"\b([A-E])\b", text.upper())
-    return m.group(1) if m else "?"
+    t = text.strip()
+    if re.fullmatch(r"[A-E]", t):
+        return t
+    bold = re.findall(r"\*\*\s*([A-E])\s*\*\*", t)
+    if bold:
+        return bold[-1]
+    marker = re.findall(
+        r"(?:final answer|answer|correct option|correct choice|best answer|the answer is)\s*(?:is|:)?\s*\(?([A-E])\b",
+        t,
+        re.I,
+    )
+    if marker:
+        return marker[-1].upper()
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    if lines and re.fullmatch(r"[A-E][\.\)]?", lines[-1], re.I):
+        return lines[-1][0].upper()
+    letters = set(re.findall(r"\b([A-E])\b", t.upper()))
+    if len(letters) == 1:
+        return letters.pop()
+    return "?"
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config.yaml")
-    ap.add_argument("--mode", choices=["esc", "mcq"], default="esc")
+    ap.add_argument("--mode", choices=["esc", "mcq", "council"], default="esc")
     ap.add_argument("--no-rag", action="store_true")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--resume", action="store_true", help="skip tasks already successfully graded in the output file")
+    ap.add_argument("--redo-bad", action="store_true", help="re-run pairs whose stored reply yields no extractable letter")
     args = ap.parse_args()
 
     cfg = cfgmod.load(args.config)
@@ -106,12 +237,24 @@ def main():
             questions = questions[: args.limit]
         raw_path, graded_path = run["raw_path"], run["graded_path"]
 
+    if args.mode == "council":
+        run_council(cfg, load_mcq(run["mcq_path"], args.limit), run, args)
+        return
+
     Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
     Path(graded_path).parent.mkdir(parents=True, exist_ok=True)
 
     done = set()
     if args.resume:
-        done = {(r["id"], r["responder"]) for r in load_done(graded_path)}
+        latest = {}
+        for r in load_done(graded_path):
+            latest[(r["id"], r["responder"])] = r
+        done = set(latest)
+        if args.redo_bad:
+            bad = {k for k, r in latest.items() if extract_letter(r.get("reply") or "") == "?"}
+            done -= bad
+            if bad:
+                print(f"redo-bad: re-running {len(bad)} ambiguous replies")
         if done:
             print(f"resume: {len(done)} completed results found, skipping them")
 
@@ -220,7 +363,7 @@ def main():
                 "pred": "?",
                 "correct": 0,
                 "rag_enabled": 0,
-                "context": "",
+                "context": f"ERROR: {e}",
                 "latency_total_s": -1.0,
             }
 

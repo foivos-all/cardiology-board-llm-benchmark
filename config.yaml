@@ -14,9 +14,13 @@ responders:
 
 reviewers:
   - model: openrouter/anthropic/claude-opus-5.5
+    max_tokens: 512
   - model: openrouter/anthropic/claude-sonnet-5.5
+    max_tokens: 512
   - model: openrouter/openai/gpt-6.1-sol
+    max_tokens: 512
   - model: openrouter/openai/gpt-6.1-terra
+    max_tokens: 512
 
 reviewer_map:
   openrouter/anthropic/claude-opus-5.5: openrouter/openai/gpt-6.1-sol
@@ -29,7 +33,7 @@ reviewer_map:
   openrouter/google/gemini-3.5-flash-lite: openrouter/openai/gpt-6.1-terra
 
 judge:
-  model: openrouter/anthropic/claude-opus-5.5
+  model: openrouter/x-ai/grok-4.7
   temperature: 0.0
   max_tokens: 512
 
@@ -41,6 +45,7 @@ run:
   mcq_path: mcq.json
   mcq_raw_path: outputs/mcq_raw.jsonl
   mcq_graded_path: outputs/mcq_graded.csv
+  mcq_council_path: outputs/mcq_council.csv
 
 rag:
   enabled: false
