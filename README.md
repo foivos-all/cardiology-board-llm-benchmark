@@ -9,11 +9,14 @@ Ask ESC cardiology questions to multiple LLMs with responder, reviewer, judge ro
 - `config.yaml` - models, reviewer mapping, run paths, RAG settings
 - `questions.csv` / `questions.json` - 38 ESC Q&As (id, category, question, reference_answer)
 - `mcq.csv` / `mcq.json` - 1,126 MCQs from CATHSAP/ACCSAP (828 flagged usable: no images/video)
-- `src/pipeline.py` - `--mode esc` (responder/reviewer/judge) or `--mode mcq` (letter answer, exact match)
+- `src/pipeline.py` - `--mode esc` (responder/reviewer/judge), `--mode mcq` (letter answer, exact match) or `--mode council` (cross-family review + external judge)
 - `src/retrieval.py` - Qdrant top-k retrieval for RAG context
 - `src/analysis.py` - accuracy and score summary (ESC mode)
+- `src/mcq_analysis.py` - single-model MCQ accuracy, Wilson CIs, per-module heatmap
+- `src/council_analysis.py` - council vs best single / majority / judge-only / oracle, stratified split, McNemar, review-flip rates, figures
 - `scripts/parse_mcq.py` - extract MCQs from the PDF banks and join Excel answer keys
 - `scripts/build_rag_index.py` - chunk a guidelines PDF and index it into Qdrant
+- `reports/` - baseline write-up (`council_baseline.md`, `.docx`, `.pdf`)
 - `outputs/` - run outputs (gitignored)
 - `qdrant_data/` - local Qdrant storage (gitignored)
 
@@ -42,7 +45,7 @@ Parse the PDF banks + Excel answer keys into `mcq.csv`/`mcq.json` (committed; re
 python scripts/parse_mcq.py
 ```
 
-Zero-shot run (8 models, letter answers, exact-match grading, ~1.5-2 h, ~$15):
+Zero-shot run (8 models, letter answers, exact-match grading; actual: ~1.5 h, ~$8.20):
 
 ```
 python src/pipeline.py --mode mcq
@@ -57,6 +60,31 @@ python src/pipeline.py --mode mcq --resume
 ```
 
 `--resume` skips (question, model) pairs that already succeeded in the output file and retries the rest. Without it, the output files are overwritten.
+
+Re-query replies whose letter could not be parsed (counted as `pred="?"`):
+
+```
+python src/pipeline.py --mode mcq --redo-bad
+```
+
+### Council arm (review + judge)
+
+Reuses the drafts in `outputs/mcq_graded.csv` (no re-drafting), adds 8 cross-family reviews per question and a judge outside the panel (`openrouter/x-ai/grok-4.7`):
+
+```
+python src/pipeline.py --mode council
+```
+
+Outputs `outputs/mcq_council.csv` — revised answers, judge decision, and the control arm (same judge, raw drafts, no review). ~$44, ~45 min.
+
+### Analysis
+
+```
+python src/mcq_analysis.py        # outputs/mcq_summary.csv + single-model figures
+python src/council_analysis.py    # outputs/council_summary.csv + council figures
+```
+
+Figures land in `outputs/figures/` (PNG + PDF at 300 dpi), and the write-up with the current numbers is in `reports/council_baseline.md`.
 
 ### ESC pilot (38 open-ended questions)
 
@@ -84,7 +112,9 @@ python src/analysis.py --graded outputs/graded.csv
 
 ## Config
 
-Each entry in `responders`, `reviewers`, `judge` is an object with `model`, `temperature`, `max_tokens`. Missing values fall back to `defaults`. `reviewer_map` picks the reviewer per responder; mapping a model to itself allows self-review.
+Each entry in `responders`, `reviewers`, `judge` is an object with `model`, `temperature`, `max_tokens`. Missing values fall back to `defaults`. `reviewer_map` picks the reviewer per responder; mapping a model to itself allows self-review. The judge is deliberately **outside** the panel (`x-ai/grok-4.7`) so it never scores its own answer; reviewer `max_tokens` is 512 because only one sentence plus a final letter is requested.
+
+Run paths live under `run:` — `mcq_path` (questions), `mcq_graded_path` (drafts), `mcq_council_path` (council results).
 
 `rag.enabled: true` injects top-5 retrieved chunks into responder and reviewer prompts. `--no-rag` or removing the `rag` block runs plain zero-shot.
 
@@ -98,6 +128,8 @@ All models are served through OpenRouter (one `OPENROUTER_API_KEY` in `.env`, Li
 2. Reviewer critiques draft (+ same context) and revises
 3. Judge compares final answer to reference, returns score 0-1, correct if >= threshold (0.5, as in the paper)
 
+In MCQ and council modes step 3 differs: there is no reference answer in the judge prompt. The judge picks one of the eight anonymous revisions (control arm: the eight raw drafts) and grading is exact letter match against the published key, done offline.
+
 ## TODO
 
 - [x] Parse all 38 ESC questions into questions.csv/json
@@ -107,6 +139,9 @@ All models are served through OpenRouter (one `OPENROUTER_API_KEY` in `.env`, Li
 - [x] Finalize model list (8 OpenRouter models, all verified)
 - [x] Parse MCQ banks (1,126 questions, 828 usable)
 - [x] MCQ mode in pipeline (letter answers, exact-match grading)
-- [ ] Full zero-shot MCQ run (experiment A)
-- [ ] MCQ analysis + paper figures
-- [ ] RAG arm (experiment B) and council arm (experiment C)
+- [x] Full zero-shot MCQ run (experiment A, 6,624 calls, ~$8.20)
+- [x] MCQ analysis + paper figures
+- [x] Council arm (experiment C): 96.2% vs 95.7% best single, +3.3 pts on contested items
+- [x] Baseline report (`reports/council_baseline.md` / `.docx` / `.pdf`)
+- [ ] RAG arm (experiment B) — needs `guidelines.pdf` and a built index
+- [ ] Self-consistency baseline and calibration run
