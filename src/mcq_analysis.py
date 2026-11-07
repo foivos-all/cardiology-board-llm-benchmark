@@ -10,6 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 
+import plotstyle
 from pipeline import extract_letter
 
 
@@ -50,16 +51,27 @@ def savefig(fig, outdir, name):
 
 
 MOD_LABEL = {
-    "1. Case Selection & Managment": "Case Selection & Management",
-    "3. Heart Failure & Cardiomyo...": "Heart Failure & Cardiomyopathy",
-    "4. Complications": "Complications of Coronary Interventions",
-    "5. Catheter-Based Management": "Catheter-Based Management (Noncoronary)",
-    "7. Anatomy": "Anatomy, Variants & Pathology",
-    "8. Systemic Hypertension and Hy": "Systemic Hypertension & Hypotension",
-    "9. Pulmonary Circulation Disord": "Pulmonary Circulation Disorders",
-    "10. Systemic Disorders Affectin": "Systemic Disorders Affecting the Circulation",
-    "11. Miscellaneous Topics in Car": "Miscellaneous Topics in CV Medicine",
+    "1. Case Selection & Managment": "Case Selection",
+    "2. Procedural Techniques I": "Procedural Techniques I",
+    "3. Procedural Techniques II": "Procedural Techniques II",
+    "4. Complications": "Complications",
+    "5. Catheter-Based Management": "Catheter-Based (Noncoron.)",
+    "6. Basic science": "Basic Science",
+    "7. Anatomy": "Anatomy & Variants",
+    "8. Pharmacology": "Pharmacology",
+    "9. Cardiac Imaging & Assessment": "Imaging & Assessment",
+    "10. Miscellaneous Topics": "Misc. Topics",
+    "1. Arrhythmias": "Arrhythmias",
+    "2. Coronary Artery Disease": "Coronary Disease",
+    "3. Heart Failure & Cardiomyo...": "Heart Failure",
     "4. Valvular disease": "Valvular Disease",
+    "5. Pericaridal Disease": "Pericardial Disease",
+    "6. Congenital Heart Disease": "Congenital HD",
+    "7. Vascular Diseases": "Vascular Diseases",
+    "8. Systemic Hypertension and Hy": "Hypertension & Hypotension",
+    "9. Pulmonary Circulation Disord": "Pulmonary Circulation",
+    "10. Systemic Disorders Affectin": "Systemic Disorders",
+    "11. Miscellaneous Topics in Car": "Misc. CV Medicine",
 }
 
 
@@ -67,6 +79,7 @@ def mod_label(m):
     return MOD_LABEL.get(m, m.split(". ", 1)[-1])
 
 def main():
+    plotstyle.apply()
     ap = argparse.ArgumentParser()
     ap.add_argument("--graded", default="outputs/mcq_graded.csv")
     ap.add_argument("--outdir", default="outputs/figures")
@@ -139,28 +152,22 @@ def main():
 
     order = [s["model"] for s in summary]
 
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-    y = range(len(summary))
-    ax.barh(list(y), [s["accuracy"] for s in summary], color="#3b6fb6", zorder=3)
-    ax.errorbar(
-        [s["accuracy"] for s in summary],
-        list(y),
-        xerr=[
-            [s["accuracy"] - s["ci95_lo"] for s in summary],
-            [s["ci95_hi"] - s["accuracy"] for s in summary],
-        ],
-        fmt="none",
-            ecolor="#222222",
-        capsize=3,
-        zorder=4,
-    )
-    ax.set_yticks(list(y), [short(s["model"]) for s in summary])
+    fig, ax = plt.subplots(figsize=(7.6, 3.8))
+    y = list(range(len(summary)))
+    for i, s in enumerate(summary):
+        ax.plot([s["ci95_lo"], s["ci95_hi"]], [i, i], color="#6F7B87", lw=1.6, alpha=0.55, solid_capstyle="round")
+        ax.scatter([s["accuracy"]], [i], s=46, color="#3B7EA1", edgecolor="white", linewidth=0.7, zorder=3)
+        ax.text(1.012, i, f"{round(s['accuracy'], 4):.1%}", va="center", ha="left", fontsize=8, color="#333333", clip_on=False)
+    ax.set_yticks(y, [short(s["model"]) for s in summary])
     ax.invert_yaxis()
-    ax.set_xlim(0, 1)
-    ax.set_xlabel("Accuracy (exact letter match)")
+    ax.set_xlim(0.78, 1.0)
+    ax.set_xlabel("Accuracy (exact letter match), 95% Wilson intervals")
     ax.xaxis.set_major_formatter(lambda v, pos: f"{v:.0%}")
-    ax.grid(axis="x", alpha=0.3, zorder=0)
-    ax.set_title(f"Model accuracy on ACC/CATHSAP board questions (n={summary[0]['n']} per model)")
+    ax.grid(axis="x")
+    ax.grid(axis="y", visible=False)
+    ax.tick_params(axis="y", length=0)
+    ax.spines["left"].set_visible(False)
+    ax.set_title(f"Zero-shot accuracy, n = {summary[0]['n']} questions per model")
     savefig(fig, outdir, "accuracy_by_model")
 
     vals = [
@@ -173,19 +180,42 @@ def main():
         for m in order
     ]
     vals_t = [list(col) for col in zip(*vals)]
-    fig, ax = plt.subplots(figsize=(8, 8))
-    im = ax.imshow(vals_t, cmap="RdYlGn", vmin=0.4, vmax=1.0, aspect="auto")
-    ax.set_xticks(range(len(order)), [short(m) for m in order], rotation=45, ha="right", fontsize=8)
-    ax.set_yticks(range(len(modules)), [mod_label(m) for m in modules], fontsize=8)
+    from matplotlib.colors import LinearSegmentedColormap
+
+    cmap = LinearSegmentedColormap.from_list("seq_teal", ["#F7F9F8", "#CFE3DF", "#7FB3A8", "#3E7C74", "#1F4E57"])
+    fig, ax = plt.subplots(figsize=(7.0, 6.2))
+    im = ax.imshow(vals_t, cmap=cmap, vmin=0.55, vmax=1.0, aspect="auto")
+    ax.set_xticks(range(len(order)), [short(m) for m in order], rotation=42, ha="right", fontsize=8)
+    ax.set_yticks(range(len(modules)), [mod_label(m) for m in modules], fontsize=8.2)
     for i in range(len(modules)):
         for j in range(len(order)):
             v = vals_t[i][j]
             if not math.isnan(v):
-                ax.text(j, i, f"{v:.0%}", ha="center", va="center", fontsize=6.5)
+                ax.text(j, i, f"{v:.0%}", ha="center", va="center", fontsize=8.2, color="white" if v >= 0.86 else "#2A3A3A")
+    ax.set_xticks([x - 0.5 for x in range(1, len(order))], minor=True)
+    ax.set_yticks([y - 0.5 for y in range(1, len(modules))], minor=True)
+    ax.grid(which="minor", color="white", linewidth=1.3, linestyle="-")
+    ax.grid(which="major", visible=False)
+    ax.tick_params(which="both", length=0)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
     n_cathsap = sum(1 for m in modules if bank_of[m] == "cathsap")
-    ax.axhline(n_cathsap - 0.5, color="black", lw=1.2)
-    fig.colorbar(im, ax=ax, label="accuracy", shrink=0.7)
-    ax.set_title("Accuracy by module and model (top block: CATHSAP, bottom: ACCSAP)")
+    ax.axhline(n_cathsap - 0.5, color="#222222", lw=1.3)
+    ax.text(len(order) - 0.16, (n_cathsap - 1) / 2, "CATHSAP", rotation=90, va="center", ha="center", fontsize=7, color="#777777")
+    ax.text(
+        len(order) - 0.16,
+        n_cathsap + (len(modules) - n_cathsap - 1) / 2,
+        "ACCSAP",
+        rotation=90,
+        va="center",
+        ha="center",
+        fontsize=7,
+        color="#777777",
+    )
+    cb = fig.colorbar(im, ax=ax, label="accuracy", shrink=0.62, pad=0.075)
+    cb.outline.set_linewidth(0.4)
+    cb.ax.tick_params(labelsize=7, length=2)
+    ax.set_title("Accuracy by module and model")
     savefig(fig, outdir, "model_by_module")
 
     print(f"\nwrote outputs/mcq_summary.csv and figures to {outdir}/")

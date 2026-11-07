@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 import litellm
 
 import config as cfgmod
+import jev
 import prompts
 from retrieval import Retriever, format_context
 
@@ -169,6 +170,89 @@ def run_council(cfg, questions, run, args):
         print(f"wrote {out_path}")
 
 
+def run_jev(cfg, questions, run, args):
+    jev_cfg = cfg.get("jev", {})
+    model = jev_cfg.get("model", jev.DEFAULT_MODEL)
+    out_path = Path(run.get("mcq_jev_path", "outputs/mcq_jev.csv"))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    done = set()
+    if args.resume and out_path.exists():
+        done = {
+            r["id"]
+            for r in csv.DictReader(open(out_path, newline="", encoding="utf-8"))
+            if r.get("latency_total_s") and float(r["latency_total_s"]) >= 0
+        }
+    todo = [q for q in questions if q["id"] not in done]
+    print(f"jev: {len(todo)} questions to run, {len(done)} already done (model {model})")
+
+    def work(q):
+        t0 = time.perf_counter()
+        try:
+            res = jev.ask_choice(q["question"], q["options"], model=model)
+            t1 = time.perf_counter()
+            pred = (res["choice"] or "?")[:1].upper() or "?"
+            correct = int(pred == q["answer"])
+            print(f"{q['id']}: jev={pred} key={q['answer']} conf={res['confidence']}")
+            return {
+                "id": q["id"],
+                "bank": q["bank"],
+                "module": q["module"],
+                "answer": q["answer"],
+                "model": res["model"],
+                "pred": pred,
+                "correct": correct,
+                "confidence": res["confidence"],
+                "probabilities": json.dumps(res["probabilities"], ensure_ascii=False),
+                "refused": int(res["refused"]),
+                "cost": res["cost"],
+                "input_tokens": res["input_tokens"],
+                "latency_total_s": round(t1 - t0, 2),
+            }
+        except Exception as e:
+            print(f"FAILED {q['id']} {model}: {e}")
+            return {
+                "id": q["id"],
+                "bank": q["bank"],
+                "module": q["module"],
+                "answer": q["answer"],
+                "model": model,
+                "pred": "?",
+                "correct": 0,
+                "confidence": None,
+                "probabilities": "{}",
+                "refused": 0,
+                "cost": None,
+                "input_tokens": None,
+                "latency_total_s": -1.0,
+            }
+
+    import threading
+
+    lock = threading.Lock()
+    mode = "a" if args.resume else "w"
+    with ThreadPoolExecutor(max_workers=8) as ex, open(out_path, mode, newline="", encoding="utf-8") as f:
+        w = None
+        futures = [ex.submit(work, q) for q in todo]
+        for fut in as_completed(futures):
+            rec = fut.result()
+            with lock:
+                if w is None:
+                    w = csv.DictWriter(f, fieldnames=list(rec.keys()))
+                    if f.tell() == 0:
+                        w.writeheader()
+                w.writerow(rec)
+                f.flush()
+
+    rows = [r for r in csv.DictReader(open(out_path, newline="", encoding="utf-8")) if float(r["latency_total_s"]) >= 0]
+    if rows:
+        acc = sum(int(r["correct"]) for r in rows) / len(rows)
+        cost = sum(float(r["cost"] or 0) for r in rows)
+        lat = sorted(float(r["latency_total_s"]) for r in rows)
+        print(f"\njev n={len(rows)} acc={acc:.1%} cost=${cost:.2f} median={lat[len(lat)//2]:.2f}s")
+        print(f"wrote {out_path}")
+
+
 def load_done(path):
     if not Path(path).exists():
         return []
@@ -208,7 +292,7 @@ def extract_letter(text):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config.yaml")
-    ap.add_argument("--mode", choices=["esc", "mcq", "council"], default="esc")
+    ap.add_argument("--mode", choices=["esc", "mcq", "council", "jev"], default="esc")
     ap.add_argument("--no-rag", action="store_true")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--resume", action="store_true", help="skip tasks already successfully graded in the output file")
@@ -227,6 +311,10 @@ def main():
         except Exception as e:
             print(f"RAG unavailable, continuing without context: {e}")
             retriever = None
+
+    if args.mode == "jev":
+        run_jev(cfg, load_mcq(run["mcq_path"], args.limit), run, args)
+        return
 
     if args.mode == "mcq":
         questions = load_mcq(run["mcq_path"], args.limit)

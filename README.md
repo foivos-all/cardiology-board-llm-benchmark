@@ -9,7 +9,8 @@ Ask ESC cardiology questions to multiple LLMs with responder, reviewer, judge ro
 - `config.yaml` - models, reviewer mapping, run paths, RAG settings
 - `questions.csv` / `questions.json` - 38 ESC Q&As (id, category, question, reference_answer)
 - `mcq.csv` / `mcq.json` - 1,126 MCQs from CATHSAP/ACCSAP (828 flagged usable: no images/video)
-- `src/pipeline.py` - `--mode esc` (responder/reviewer/judge), `--mode mcq` (letter answer, exact match) or `--mode council` (cross-family review + external judge)
+- `src/pipeline.py` - `--mode esc` (responder/reviewer/judge), `--mode mcq` (letter answer, exact match), `--mode council` (cross-family review + external judge) or `--mode jev` (decision-model comparator)
+- `src/jev.py` - thin client for the OpenRouter Decisions API (Jev 1.14), separate from the chat/litellm path
 - `src/retrieval.py` - Qdrant top-k retrieval for RAG context
 - `src/analysis.py` - accuracy and score summary (ESC mode)
 - `src/mcq_analysis.py` - single-model MCQ accuracy, Wilson CIs, per-module heatmap
@@ -77,11 +78,21 @@ python src/pipeline.py --mode council
 
 Outputs `outputs/mcq_council.csv` — revised answers, judge decision, and the control arm (same judge, raw drafts, no review). ~$44, ~45 min.
 
+### Jev arm (decision-model floor)
+
+Jev 1.14 (`typesafe/jev-1.14`) answers through the Decisions API rather than chat completions, so it bypasses LiteLLM:
+
+```
+python src/pipeline.py --mode jev
+```
+
+Outputs `outputs/mcq_jev.csv` — chosen letter, confidence, per-option probabilities, cost. The full bank costs about $0.02 and runs in about a minute. It cannot review drafts or write rationales, so it is used only as a zero-shot comparator.
+
 ### Analysis
 
 ```
 python src/mcq_analysis.py        # outputs/mcq_summary.csv + single-model figures
-python src/council_analysis.py    # outputs/council_summary.csv + council figures
+python src/council_analysis.py    # outputs/council_summary.csv + council figures (includes Jev)
 ```
 
 Figures land in `outputs/figures/` (PNG + PDF at 300 dpi), and the write-up with the current numbers is in `reports/council_baseline.md`.
@@ -114,7 +125,7 @@ python src/analysis.py --graded outputs/graded.csv
 
 Each entry in `responders`, `reviewers`, `judge` is an object with `model`, `temperature`, `max_tokens`. Missing values fall back to `defaults`. `reviewer_map` picks the reviewer per responder; mapping a model to itself allows self-review. The judge is deliberately **outside** the panel (`x-ai/grok-4.7`) so it never scores its own answer; reviewer `max_tokens` is 512 because only one sentence plus a final letter is requested.
 
-Run paths live under `run:` — `mcq_path` (questions), `mcq_graded_path` (drafts), `mcq_council_path` (council results).
+Run paths live under `run:` — `mcq_path` (questions), `mcq_graded_path` (drafts), `mcq_council_path` (council results), `mcq_jev_path` (decision-model results); the Jev model is set under `jev.model`.
 
 `rag.enabled: true` injects top-5 retrieved chunks into responder and reviewer prompts. `--no-rag` or removing the `rag` block runs plain zero-shot.
 
@@ -135,7 +146,8 @@ In MCQ and council modes step 3 differs: there is no reference answer in the jud
 - [x] Parse all 38 ESC questions into questions.csv/json
 - [x] Wire RAG retrieval into responder/reviewer prompts
 - [x] End-to-end ESC smoke test (full 38-Q run complete)
-- [ ] Download guidelines.pdf and build the real esc-guidelines index (RAG off until then)
+- [x] Jev 1.14 zero-shot comparator (78.1%, ECE 7.2%, $0.02 per full run)
+- [ ] Build a guideline corpus (external ESC/ACC PDFs, not the module banks) for a RAG pilot
 - [x] Finalize model list (8 OpenRouter models, all verified)
 - [x] Parse MCQ banks (1,126 questions, 828 usable)
 - [x] MCQ mode in pipeline (letter answers, exact-match grading)
