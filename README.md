@@ -17,7 +17,8 @@ Ask ESC cardiology questions to multiple LLMs with responder, reviewer, judge ro
 - `src/council_analysis.py` - council vs best single / majority / judge-only / oracle, stratified split, McNemar, review-flip rates, figures
 - `scripts/parse_mcq.py` - extract MCQs from the PDF banks and join Excel answer keys
 - `scripts/build_rag_index.py` - chunk a guidelines PDF and index it into Qdrant
-- `reports/` - baseline write-up (`council_baseline.md`, `.docx`, `.pdf`)
+- `scripts/build_report_docx.py` - build `council_report.docx` from the baseline `.docx` plus the retrieval arm
+- `reports/` - write-ups: baseline (`council_baseline.md`, `.docx`, `.pdf`), retrieval arm (`rag_full.md`), combined report (`council_report.docx`)
 - `outputs/` - run outputs (gitignored)
 - `qdrant_data/` - local Qdrant storage (gitignored)
 
