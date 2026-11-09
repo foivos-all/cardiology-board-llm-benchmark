@@ -82,12 +82,31 @@ def load_drafts(path):
     return drafts
 
 
-def run_council(cfg, questions, run, args):
+def run_council(cfg, questions, run, args, retriever=None):
     responders = cfgmod.get_responders(cfg)
     judge_cfg = cfgmod.get_judge(cfg)
     drafts = load_drafts(run["mcq_graded_path"])
     out_path = Path(run.get("mcq_council_path", "outputs/mcq_council.csv"))
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    context_cache = {}
+
+    def get_context(question):
+        """Reviewers see retrieved context; the judge never does.
+
+        The judge picks between the reviewers' answers, so giving it the same
+        passages they reasoned from would let it re-derive the answer instead of
+        weighing their arguments, and would make the arm look better than it is.
+        """
+        if not retriever:
+            return ""
+        if question not in context_cache:
+            try:
+                context_cache[question] = format_context(retriever.retrieve(question))
+            except Exception as e:
+                print(f"RAG retrieve failed for {question[:40]}..., continuing without context: {e}")
+                context_cache[question] = ""
+        return context_cache[question]
 
     done = set()
     if args.resume and out_path.exists():
@@ -103,13 +122,14 @@ def run_council(cfg, questions, run, args):
 
     def work(q):
         t0 = time.perf_counter()
+        context = get_context(q["question"])
         reviews, revised, raw_reviews = [], {}, []
         for r in responders:
             draft = drafts[q["id"]].get(r["model"], "")
             if not draft:
                 continue
             reviewer = cfgmod.get_reviewer_for(cfg, r["model"])
-            text = ask(reviewer, prompts.reviewer_mcq_messages(q["question"], q["options"], draft))
+            text = ask(reviewer, prompts.reviewer_mcq_messages(q["question"], q["options"], draft, context))
             letter, rationale = parse_answer_rationale(text)
             revised[r["model"].rsplit("/", 1)[-1]] = letter
             reviews.append({"letter": letter, "rationale": rationale, "model": r["model"]})
@@ -142,10 +162,25 @@ def run_council(cfg, questions, run, args):
             ),
             "judge_rationale": jrat,
             "judge_model": judge_cfg["model"],
+            "rag_enabled": int(bool(context)),
+            "context_sources": ",".join(
+                sorted({line.split(")")[0].split("(")[-1] for line in context.split("\n\n") if line.startswith("[")})
+            ),
             "latency_total_s": round(t1 - t0, 2),
         }
 
     import threading
+
+    if retriever and todo:
+        unique = {q["question"] for q in todo}
+        t_pre = time.perf_counter()
+        for question in unique:
+            get_context(question)
+        missing_ctx = sum(1 for v in context_cache.values() if not v)
+        print(
+            f"context: prefetched {len(unique)} questions in {time.perf_counter() - t_pre:.1f}s "
+            f"({missing_ctx} without context)"
+        )
 
     lock = threading.Lock()
     mode = "a" if args.resume else "w"
@@ -297,36 +332,76 @@ def main():
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--resume", action="store_true", help="skip tasks already successfully graded in the output file")
     ap.add_argument("--redo-bad", action="store_true", help="re-run pairs whose stored reply yields no extractable letter")
+    ap.add_argument("--rag", action="store_true", help="force guideline retrieval even if rag.enabled is false")
+    ap.add_argument("--ids-file", default=None, help="restrict to question ids listed in this CSV/text file")
+    ap.add_argument("--models", default=None, help="comma-separated substrings to restrict responders, e.g. opus,sol,gemini-3.8")
+    ap.add_argument("--tag", default=None, help="suffix output files, e.g. --tag ragpilot -> outputs/mcq_graded_ragpilot.csv")
     args = ap.parse_args()
 
     cfg = cfgmod.load(args.config)
+    if args.models:
+        pats = [p.strip().lower() for p in args.models.split(",") if p.strip()]
+        keep = [e for e in cfg.get("responders", []) if any(p in e["model"].lower() for p in pats)]
+        if not keep:
+            raise SystemExit(f"no responders matched --models {args.models}")
+        cfg["responders"] = keep
     responders = cfgmod.get_responders(cfg)
     run = cfg["run"]
+    if args.tag:
+        for key in ("raw_path", "graded_path", "mcq_raw_path", "mcq_graded_path", "mcq_council_path", "mcq_jev_path"):
+            if key in run:
+                p = Path(run[key])
+                run[key] = str(p.with_name(f"{p.stem}_{args.tag}{p.suffix}"))
+        print(f"tag: {args.tag} -> {run['mcq_graded_path']}")
+    print(f"panel: {', '.join(r['model'].rsplit('/', 1)[-1] for r in responders)}")
 
-    rag_cfg = None if args.no_rag else cfgmod.get_rag(cfg)
+    allowed = None
+    if args.ids_file:
+        allowed = {
+            line.split(",")[0].strip()
+            for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("id,")
+        }
+        print(f"ids-file: {len(allowed)} ids")
+
+    def take(qs):
+        qs = [q for q in qs if allowed is None or q["id"] in allowed]
+        return qs[: args.limit] if args.limit else qs
+
+    if args.no_rag:
+        rag_cfg = None
+    elif args.rag:
+        rag_cfg = cfg.get("rag")
+        if not rag_cfg:
+            raise SystemExit("--rag given but config has no rag block")
+    else:
+        rag_cfg = cfgmod.get_rag(cfg)
     retriever = None
     if rag_cfg:
         try:
             retriever = Retriever(rag_cfg)
+            print(f"rag: {rag_cfg.get('collection')} top-{rag_cfg.get('top_k', 5)}")
         except Exception as e:
+            if args.rag:
+                raise SystemExit(f"RAG requested but unavailable: {e}")
             print(f"RAG unavailable, continuing without context: {e}")
             retriever = None
+    else:
+        print("rag: off")
 
     if args.mode == "jev":
-        run_jev(cfg, load_mcq(run["mcq_path"], args.limit), run, args)
+        run_jev(cfg, take(load_mcq(run["mcq_path"])), run, args)
         return
 
     if args.mode == "mcq":
-        questions = load_mcq(run["mcq_path"], args.limit)
+        questions = take(load_mcq(run["mcq_path"]))
         raw_path, graded_path = run["mcq_raw_path"], run["mcq_graded_path"]
     else:
-        questions = load_questions(run["questions_path"])
-        if args.limit:
-            questions = questions[: args.limit]
+        questions = take(load_questions(run["questions_path"]))
         raw_path, graded_path = run["raw_path"], run["graded_path"]
 
     if args.mode == "council":
-        run_council(cfg, load_mcq(run["mcq_path"], args.limit), run, args)
+        run_council(cfg, take(load_mcq(run["mcq_path"])), run, args, retriever)
         return
 
     Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
@@ -346,14 +421,20 @@ def main():
         if done:
             print(f"resume: {len(done)} completed results found, skipping them")
 
+    context_cache = {}
+
     def get_context(question):
         if not retriever:
             return ""
+        if question in context_cache:
+            return context_cache[question]
         try:
-            return format_context(retriever.retrieve(question))
+            context = format_context(retriever.retrieve(question))
         except Exception as e:
             print(f"RAG retrieve failed for {question[:40]}..., continuing without context: {e}")
-            return ""
+            context = ""
+        context_cache[question] = context
+        return context
 
     def work_esc(q, responder):
         try:
@@ -458,6 +539,19 @@ def main():
     work = work_mcq if args.mode == "mcq" else work_esc
     tasks = [(q, r) for q in questions for r in responders if (q["id"], r["model"]) not in done]
     print(f"{args.mode}: {len(questions)} questions x {len(responders)} models = {len(tasks)} calls to run")
+
+    # Retrieve sequentially: the local Qdrant store is SQLite-backed and does not
+    # want eight concurrent readers, and each question is retrieved once anyway.
+    if retriever:
+        unique = {q["question"] for q, _ in tasks}
+        t_pre = time.perf_counter()
+        for question in unique:
+            get_context(question)
+        missing = sum(1 for v in context_cache.values() if not v)
+        print(
+            f"context: prefetched {len(unique)} questions in {time.perf_counter() - t_pre:.1f}s "
+            f"({missing} without context)"
+        )
 
     import threading
 

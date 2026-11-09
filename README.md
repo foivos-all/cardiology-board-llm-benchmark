@@ -97,12 +97,14 @@ python src/council_analysis.py    # outputs/council_summary.csv + council figure
 
 Figures land in `outputs/figures/` (PNG + PDF at 300 dpi), and the write-up with the current numbers is in `reports/council_baseline.md`.
 
-### ESC pilot (38 open-ended questions)
+### Open-ended pilot (38 ESC-derived questions)
 
-1. RAG index. Download the full 2020 ESC NSTE-ACS guidelines PDF (Collet et al.), save it as `guidelines.pdf` next to `config.yaml`, then:
+These questions are framed against ESC recommendations, so any RAG index for them must not contain ESC guideline text: the ESC reserves all rights to license its guidelines for use in AI/ML systems and requires a formal licence agreement, and the ACC/AHA guidelines are not open access. Use the CC BY corpus instead.
+
+1. RAG index over the open corpus:
 
 ```
-python scripts/build_rag_index.py --pdf guidelines.pdf --collection esc-guidelines --query "type 2 MI tachycardia"
+python scripts/build_rag_index.py --pdf-dir corpus/open --collection open-guidelines --query "type 2 MI tachycardia"
 ```
 
 This chunks (~500 tokens, paper-matching `all-MiniLM-L6-v2` embeddings, fully local) and stores in `./qdrant_data`. The `--query` check should return relevant chunks. Skip this if running `--no-rag`.
@@ -119,6 +121,61 @@ python src/pipeline.py --mode esc [--no-rag]
 
 ```
 python src/analysis.py --graded outputs/graded.csv
+```
+
+### RAG pilot (MCQ bank, 3 models)
+
+The corpus is built only from open-licensed material — Europe PMC articles under plain CC BY. No ESC or ACC/AHA guideline text is included: the ESC reserves AI/LLM rights over its guidelines and requires a formal licence, and the ACC/AHA guidelines are not open access.
+
+Build the corpus (26 cardiology topics mapped to the question-bank modules; re-running resumes and re-verifies files already on disk):
+
+```
+python scripts/fetch_open_corpus.py --per-topic 8 --max-total 220
+```
+
+Each article's licence is checked twice — the search filter and the XML itself — and only plain CC BY is kept. `corpus/open/_manifest.json` and `_sources.csv` record the title, journal, year, DOI and licence of every file, and the indexer indexes **only** files listed in the manifest.
+
+Build the index:
+
+```
+python scripts/build_rag_index.py --pdf-dir corpus/open --collection open-guidelines --query "type 2 MI tachycardia"
+```
+
+Two details matter for retrieval quality. The embedding model is `BAAI/bge-small-en-v1.5`, which has a 512-token window, so a 2,000-character chunk is embedded in full — `all-MiniLM-L6-v2` truncates at 256 tokens and silently drops about half of every chunk. Contributor/affiliation blocks are filtered out before indexing, since they match clinical questions without containing clinical content.
+
+Check retrieval on real pilot items before running the pilot:
+
+```
+python scripts/check_retrieval.py --n 12
+```
+
+Pick the stratified pilot set (all 12 all-model-wrong items, all 178 contested items, 100 sampled unanimous, seed 42). Only needed for a reduced pilot; the full run below ignores it:
+
+```
+python scripts/select_pilot.py
+```
+
+Run the full RAG arms (all 8 models, all items). `--tag ragfull` writes `*_ragfull` files so the baseline is untouched:
+
+```
+python src/pipeline.py --mode mcq --rag --tag ragfull
+python src/pipeline.py --mode council --rag --tag ragfull
+```
+
+The council arm reads its drafts from the tagged MCQ run and writes `outputs/mcq_council_ragfull.csv`, so the MCQ arm must finish first. Reviewers receive retrieved context; the judge does not, because judging between reviews while holding the same passages would let it re-derive the answer instead of weighing the arguments.
+
+For a reduced run, `--models opus,sol` and `--ids-file outputs/pilot_ids.txt` restrict the panel and items.
+
+Compare against the baseline (paired, exact McNemar, by model, module and arm):
+
+```
+python scripts/compare_rag.py
+```
+
+Estimate a run's cost before starting it, using live OpenRouter prices and measured token counts:
+
+```
+python scripts/estimate_cost.py
 ```
 
 ## Config

@@ -7,3 +7,7 @@ venv/
 *.pdf
 *.xlsx
 qdrant_data/
+corpus/
+*.log
+*.stdout
+*.stderr

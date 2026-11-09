@@ -1,7 +1,7 @@
 def responder_messages(question, context=""):
     user = question
     if context:
-        user = f"Question:\n{question}\n\nGuideline context:\n{context}\n\nAnswer the question grounded in the guideline context above."
+        user = f"Question:\n{question}\n\nReference context:\n{context}\n\nAnswer the question grounded in the reference context above."
     return [
         {"role": "system", "content": "You are a cardiology assistant. Answer the clinical question directly and concisely."},
         {"role": "user", "content": user},
@@ -12,7 +12,7 @@ def mcq_messages(question, options, context=""):
     opts = "\n".join(f"{k}.{v}" for k, v in sorted(options.items()))
     user = f"Question:\n{question}\n\nOptions:\n{opts}\n\nReply with only the letter of the correct option."
     if context:
-        user = f"Question:\n{question}\n\nOptions:\n{opts}\n\nGuideline context:\n{context}\n\nReply with only the letter of the correct option, grounded in the guideline context above."
+        user = f"Question:\n{question}\n\nOptions:\n{opts}\n\nReference context:\n{context}\n\nReply with only the letter of the correct option, grounded in the reference context above."
     return [
         {"role": "system", "content": "You are a cardiology board exam assistant. Answer multiple-choice questions with a single letter."},
         {"role": "user", "content": user},
@@ -22,7 +22,7 @@ def mcq_messages(question, options, context=""):
 def reviewer_messages(question, draft, context=""):
     user = f"Question:\n{question}\n\nDraft answer:\n{draft}\n\nFirst critique the draft, then provide your revised answer."
     if context:
-        user = f"Question:\n{question}\n\nGuideline context:\n{context}\n\nDraft answer:\n{draft}\n\nFirst critique the draft against the guideline context, then provide your revised answer grounded in it."
+        user = f"Question:\n{question}\n\nReference context:\n{context}\n\nDraft answer:\n{draft}\n\nFirst critique the draft against the reference context, then provide your revised answer grounded in it."
     return [
         {"role": "system", "content": "You are a cardiology reviewer. Critique the draft answer, then give a revised final answer. Return both parts."},
         {"role": "user", "content": user},
@@ -36,13 +36,16 @@ def judge_messages(question, reference, final):
     ]
 
 
-def reviewer_mcq_messages(question, options, draft):
+def reviewer_mcq_messages(question, options, draft, context=""):
     opts = "\n".join(f"{k}. {v}" for k, v in sorted(options.items()))
+    ctx = f"Reference context:\n{context}\n\n" if context else ""
     user = (
         f"Question:\n{question}\n\nOptions:\n{opts}\n\n"
+        f"{ctx}"
         f"Proposed answer:\n{draft}\n\n"
         "Critique the proposed answer. If it is correct, say so briefly; if not, explain the error. "
-        "Then give your own final answer in exactly this format on the last two lines:\n"
+        + ("Check it against the reference context above. " if context else "")
+        + "Then give your own final answer in exactly this format on the last two lines:\n"
         "Answer: <letter>\nRationale: <one sentence>"
     )
     return [
