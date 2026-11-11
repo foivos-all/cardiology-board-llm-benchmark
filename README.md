@@ -63,7 +63,7 @@ Place these in the repository root, with the exact filenames used by
 `scripts/parse_mcq.py`:
 
 - the 21 module PDFs (10 CATHSAP, 11 ACCSAP) — the filename for each module is
-  in the `BANK_FILES` table at the top of `scripts/parse_mcq.py`;
+  in the `BANKS` table at the top of `scripts/parse_mcq.py`;
 - `CATHSAP Answers.xlsx` and `ACCSAP answers.xlsx`.
 
 `scripts/parse_mcq.py` joins items to answers on module and question number, so
