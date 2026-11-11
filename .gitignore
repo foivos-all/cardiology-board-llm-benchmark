@@ -6,8 +6,15 @@ __pycache__/
 venv/
 *.pdf
 *.xlsx
+*.docx
 qdrant_data/
 corpus/
+reports/
+mcq.csv
+mcq.json
+questions.csv
+questions.json
 *.log
 *.stdout
 *.stderr
+~$*
