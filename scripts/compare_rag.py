@@ -96,7 +96,7 @@ def main():
     ap.add_argument("--council-baseline", default="outputs/mcq_council.csv")
     ap.add_argument("--council-rag", default="outputs/mcq_council_ragfull.csv")
     ap.add_argument("--bank", default="mcq.json", help="for module labels")
-    ap.add_argument("--out-md", default="reports/rag_full.md")
+    ap.add_argument("--out-md", default="outputs/rag_full.md")
     ap.add_argument("--out-csv", default="outputs/rag_full_comparison.csv")
     args = ap.parse_args()
 
