@@ -81,7 +81,7 @@ def mod_label(m):
 def main():
     plotstyle.apply()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--graded", default="outputs/mcq_graded.csv")
+    ap.add_argument("--graded", default="outputs/mcq_graded_regraded.csv")
     ap.add_argument("--outdir", default="outputs/figures")
     args = ap.parse_args()
 

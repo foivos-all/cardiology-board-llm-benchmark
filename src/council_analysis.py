@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 
 import plotstyle
 from pipeline import extract_letter
+from voting import is_tied, majority_letter
 
 
 def wilson(ok, n, z=1.96):
@@ -84,7 +85,7 @@ def mod_label(m):
 def main():
     plotstyle.apply()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--graded", default="outputs/mcq_graded.csv")
+    ap.add_argument("--graded", default="outputs/mcq_graded_regraded.csv")
     ap.add_argument("--council", default="outputs/mcq_council.csv")
     ap.add_argument("--jev", default="outputs/mcq_jev.csv")
     ap.add_argument("--outdir", default="outputs/figures")
@@ -118,13 +119,13 @@ def main():
     oracle = 0
     contested = []
     for q in ids:
-        letters = Counter(v for v in drafts[q].values() if v != "?")
+        votes = list(drafts[q].values())
+        letters = Counter(v for v in votes if v != "?")
         ans = council[q]["answer"]
         if letters:
-            top = letters.most_common()
-            if len(top) > 1 and top[0][1] == top[1][1]:
+            if is_tied(votes):
                 tie += 1
-            mv_ok += int(top[0][0] == ans)
+            mv_ok += int(majority_letter(votes) == ans)
             oracle += int(ans in letters)
         if len(set(letters)) > 1:
             contested.append(q)
@@ -134,8 +135,7 @@ def main():
     agree_mv = sum(
         1
         for q in ids
-        if Counter(v for v in drafts[q].values() if v != "?").most_common(1)
-        and Counter(v for v in drafts[q].values() if v != "?").most_common(1)[0][0] == council[q]["judge_pred"]
+        if majority_letter(list(drafts[q].values())) == council[q]["judge_pred"]
     )
 
     flips = Counter()
@@ -176,10 +176,10 @@ def main():
     singles_sorted = sorted(single.items(), key=lambda kv: -kv[1])
     for m, ok in singles_sorted:
         r = row(ok, n)
-        print(f"{short(m):28s} {n:5d} {r['accuracy']:7.1%}   [{r['ci95_lo']:.3f}, {r['ci95_hi']:.3f}]")
+        print(f"{short(m):28s} {n:5d} {ok/n:7.1%}   [{r['ci95_lo']:.3f}, {r['ci95_hi']:.3f}]")
     if jev_n:
         r = row(jev_ok, jev_n)
-        print(f"{'jev-1.14 (zero-shot)':28s} {jev_n:5d} {r['accuracy']:7.1%}   [{r['ci95_lo']:.3f}, {r['ci95_hi']:.3f}]")
+        print(f"{'jev 1.14 (decision model)':28s} {jev_n:5d} {jev_ok/jev_n:7.1%}   [{r['ci95_lo']:.3f}, {r['ci95_hi']:.3f}]")
     for name, ok in [
         ("majority vote", mv_ok),
         ("judge (no review)", raw_ok),
@@ -187,7 +187,7 @@ def main():
         ("oracle (any model)", oracle),
     ]:
         r = row(ok, n)
-        print(f"{name:28s} {n:5d} {r['accuracy']:7.1%}   [{r['ci95_lo']:.3f}, {r['ci95_hi']:.3f}]")
+        print(f"{name:28s} {n:5d} {ok/n:7.1%}   [{r['ci95_lo']:.3f}, {r['ci95_hi']:.3f}]")
     print(f"\nunanimous: {n - len(contested)}  contested: {len(contested)}  MV ties: {tie}")
     print(f"judge==majority: {agree_mv}/{n} ({agree_mv / n:.1%})")
     print(f"McNemar council vs {short(best_model)}: b={b} c={c} p={mcnemar_exact(b, c):.4g}")
@@ -202,10 +202,7 @@ def main():
             "n": len(subset),
             "best_single": sum(1 for q in subset if drafts[q].get(best_model) == council[q]["answer"]),
             "majority": sum(
-                1
-                for q in subset
-                if Counter(v for v in drafts[q].values() if v != "?").most_common(1)
-                and Counter(v for v in drafts[q].values() if v != "?").most_common(1)[0][0] == council[q]["answer"]
+                1 for q in subset if majority_letter(list(drafts[q].values())) == council[q]["answer"]
             ),
             "judge_no_review": sum(int(council[q]["judge_raw_correct"]) for q in subset),
             "council": sum(int(council[q]["judge_correct"]) for q in subset),
@@ -235,7 +232,7 @@ def main():
     colors = ["#6F7B87"] * len(singles_sorted) + ["#c68b3c", "#8a6bb0", "#2e8b57"]
     counts = [n] * len(labels)
     if jev_n:
-        labels.insert(len(singles_sorted), "jev-1.14 (zero-shot)")
+        labels.insert(len(singles_sorted), "jev 1.14 (decision model)")
         values.insert(len(singles_sorted), jev_ok / jev_n)
         colors.insert(len(singles_sorted), "#c96a5a")
         counts.insert(len(singles_sorted), jev_n)
@@ -245,7 +242,7 @@ def main():
         lo, hi = wilson(int(round(v * counts[i])), counts[i])
         ax.plot([lo, hi], [i, i], color=c, lw=1.6, solid_capstyle="round", alpha=0.55, zorder=2)
         ax.scatter([v], [i], s=46, color=c, edgecolor="white", linewidth=0.7, zorder=3)
-        ax.text(1.012, i, f"{round(v, 4):.1%}", va="center", ha="left", fontsize=8, color="#333333", clip_on=False)
+        ax.text(1.012, i, f"{v:.1%}", va="center", ha="left", fontsize=8, color="#333333", clip_on=False)
     ax.axvline(single[best_model] / n, color="#555555", ls=(0, (4, 4)), lw=0.9, zorder=1)
     ax.set_yticks(y, labels)
     ax.invert_yaxis()
@@ -261,14 +258,19 @@ def main():
     savefig(fig, outdir, "council_headline")
 
     if jev_n:
-        confs, pk, oks = [], [], []
+        confs, briers, oks = [], [], []
         for q in jev_ids:
             r = jev_rows[q]
             probs = json.loads(r["probabilities"]) if r.get("probabilities") else {}
             confs.append(float(r["confidence"]))
-            pk.append(float(probs.get(r["answer"], 0.0)))
             oks.append(int(r["correct"]))
-        brier = sum((p - 1.0) ** 2 for p in pk) / jev_n
+            if probs:
+                briers.append(
+                    sum((p - (1.0 if k == r["answer"] else 0.0)) ** 2 for k, p in probs.items()) / len(probs)
+                )
+            else:
+                briers.append(0.0)
+        brier = sum(briers) / jev_n
         bins = [[] for _ in range(10)]
         for c, o in zip(confs, oks):
             bins[min(int(c * 10), 9)].append((c, o))
@@ -355,8 +357,7 @@ def main():
             sum(
                 1
                 for q in contested
-                if Counter(v for v in drafts[q].values() if v != "?").most_common(1)
-                and Counter(v for v in drafts[q].values() if v != "?").most_common(1)[0][0] == council[q]["answer"]
+                if majority_letter(list(drafts[q].values())) == council[q]["answer"]
             )
             / cn,
             sum(int(council[q]["judge_raw_correct"]) for q in contested) / cn,
@@ -369,7 +370,7 @@ def main():
             lo, hi = wilson(int(round(v * cn)), cn)
             ax.plot([lo, hi], [i, i], color=c, lw=1.6, alpha=0.55, solid_capstyle="round", zorder=2)
             ax.scatter([v], [i], s=46, color=c, edgecolor="white", linewidth=0.7, zorder=3)
-            ax.text(hi + 0.004, i, f"{round(v, 4):.1%}", va="center", ha="left", fontsize=8, color="#333333")
+            ax.text(hi + 0.004, i, f"{v:.1%}", va="center", ha="left", fontsize=8, color="#333333")
         ax.set_yticks(yy, names)
         ax.invert_yaxis()
         ax.set_xlim(0.76, 0.94)
