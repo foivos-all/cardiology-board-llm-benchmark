@@ -14,28 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import config as cfgmod  # noqa: E402
-
-PRICES = {
-    "anthropic/claude-opus-5.5": (4.0, 20.0),
-    "anthropic/claude-sonnet-5.5": (2.0, 10.0),
-    "anthropic/claude-haiku-5.5": (0.1, 0.5),
-    "openai/gpt-6.1-sol": (2.0, 10.0),
-    "openai/gpt-6.1-terra": (1.0, 5.0),
-    "openai/gpt-6-luna": (0.1, 0.5),
-    "google/gemini-3.8-flash": (0.825, 4.125),
-    "google/gemini-3.5-flash-lite": (0.3, 2.5),
-    "x-ai/grok-4.7": (2.0, 6.0),
-}
-
-
-def tok(text):
-    return max(1, round(len(text) / 4))
-
-
-def cost(model, tin, tout):
-    model = model.removeprefix("openrouter/")
-    pin, pout = PRICES[model]
-    return tin / 1e6 * pin + tout / 1e6 * pout
+from pricing import cost, tok  # noqa: E402
 
 
 cfg = cfgmod.load("config.yaml")
