@@ -227,34 +227,102 @@ def main():
             r = row(ok, n)
             w.writerow([name, n, ok, r["accuracy"], r["ci95_lo"], r["ci95_hi"]])
 
-    labels = [short(m) for m, _ in singles_sorted] + ["majority vote", "judge (no review)", "council"]
-    values = [ok / n for _, ok in singles_sorted] + [mv_ok / n, raw_ok / n, council_ok / n]
-    colors = ["#6F7B87"] * len(singles_sorted) + ["#c68b3c", "#8a6bb0", "#2e8b57"]
-    counts = [n] * len(labels)
+    # rows are grouped: single models, then the decision model, then the
+    # combination strategies. A blank row separates the groups.
+    rows = [(short(m), ok / n, n, "single") for m, ok in singles_sorted]
     if jev_n:
-        labels.insert(len(singles_sorted), "jev 1.14 (decision model)")
-        values.insert(len(singles_sorted), jev_ok / jev_n)
-        colors.insert(len(singles_sorted), "#c96a5a")
-        counts.insert(len(singles_sorted), jev_n)
-    fig, ax = plt.subplots(figsize=(8.2, 4.6))
-    y = list(range(len(labels)))
-    for i, (v, c) in enumerate(zip(values, colors)):
-        lo, hi = wilson(int(round(v * counts[i])), counts[i])
-        ax.plot([lo, hi], [i, i], color=c, lw=1.6, solid_capstyle="round", alpha=0.55, zorder=2)
-        ax.scatter([v], [i], s=46, color=c, edgecolor="white", linewidth=0.7, zorder=3)
-        ax.text(1.012, i, f"{v:.1%}", va="center", ha="left", fontsize=8, color="#333333", clip_on=False)
-    ax.axvline(single[best_model] / n, color="#555555", ls=(0, (4, 4)), lw=0.9, zorder=1)
-    ax.set_yticks(y, labels)
-    ax.invert_yaxis()
-    ax.set_xlim(0.70, 1.0)
+        rows.append(("Jev 1.14", jev_ok / jev_n, jev_n, "decision"))
+    rows += [
+        ("Majority vote", mv_ok / n, n, "combo"),
+        ("Judge, no review", raw_ok / n, n, "combo"),
+        ("Council", council_ok / n, n, "combo"),
+    ]
+    colour = {
+        "Jev 1.14": plotstyle.RED,
+        "Majority vote": plotstyle.ORANGE,
+        "Judge, no review": plotstyle.PURPLE,
+        "Council": plotstyle.GREEN,
+    }
+    ys, y, prev = [], 0.0, None
+    for _, _, _, kind in rows:
+        if prev is not None and kind != prev:
+            y += 0.85
+        ys.append(y)
+        y += 1.0
+        prev = kind
+
+    fig, ax = plt.subplots(figsize=(7.6, 4.7))
+    for (label, v, count, kind), yy in zip(rows, ys):
+        c = colour.get(label, plotstyle.GRAY)
+        lo, hi = wilson(int(round(v * count)), count)
+        highlight = label == "Council"
+        ax.plot(
+            [lo, hi],
+            [yy, yy],
+            color=c,
+            lw=2.0 if highlight else 1.5,
+            alpha=0.7 if highlight else 0.5,
+            solid_capstyle="round",
+            zorder=2,
+        )
+        ax.scatter(
+            [v],
+            [yy],
+            s=64 if highlight else 40,
+            color=c,
+            edgecolor="white",
+            linewidth=0.9,
+            zorder=3,
+        )
+        ax.text(
+            1.012,
+            yy,
+            f"{v:.1%}",
+            va="center",
+            ha="left",
+            fontsize=8.2,
+            color=plotstyle.INK if highlight else plotstyle.MUTED,
+            fontweight="bold" if highlight else "normal",
+            clip_on=False,
+        )
+
+    for a, b in zip(ys[:-1], ys[1:]):
+        if b - a > 1.1:
+            ax.axhline((a + b) / 2, color=plotstyle.GRID, lw=0.8, zorder=1)
+
+    ax.axvline(single[best_model] / n, color=plotstyle.FAINT, lw=0.9, zorder=1)
+    ax.annotate(
+        "best single model",
+        xy=(single[best_model] / n, 1.0),
+        xycoords=("data", "axes fraction"),
+        xytext=(0, 5),
+        textcoords="offset points",
+        ha="center",
+        va="bottom",
+        fontsize=7.2,
+        color=plotstyle.MUTED,
+        annotation_clip=False,
+    )
+    ax.set_yticks(ys, [r[0] for r in rows])
+    for tick, r in zip(ax.get_yticklabels(), rows):
+        if r[0] == "Council":
+            tick.set_fontweight("bold")
+            tick.set_color(plotstyle.INK)
+    ax.set_ylim(max(ys) + 0.6, -0.6)
+    ax.set_xlim(0.74, 1.0)
+    ax.set_xticks([0.75, 0.80, 0.85, 0.90, 0.95, 1.00])
     ax.xaxis.set_major_formatter(lambda v, pos: f"{v:.0%}")
-    ax.grid(axis="x")
+    ax.grid(axis="x", color=plotstyle.GRID, lw=0.9)
     ax.grid(axis="y", visible=False)
-    ax.set_xlabel("Accuracy (exact letter match), 95% Wilson intervals")
-    ax.set_title(f"Accuracy by strategy, n = {n} questions")
-    for side in ("left",):
-        ax.spines[side].set_visible(False)
+    ax.set_xlabel("Accuracy (exact letter match), with 95% Wilson intervals")
+    ax.spines["bottom"].set_color(plotstyle.LIGHT)
     ax.tick_params(axis="y", length=0)
+    plotstyle.title_block(
+        ax,
+        f"Accuracy by strategy on {n} board questions",
+        "The council is the most accurate strategy, 0.6 points above the best\n"
+        "single model and 36× its cost per correct answer.",
+    )
     savefig(fig, outdir, "council_headline")
 
     if jev_n:
@@ -290,63 +358,64 @@ def main():
             f"when wrong: {sum(c for c, o in zip(confs, oks) if not o) / max(1, jev_n - jev_ok):.1%}"
         )
 
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.2, 3.3), gridspec_kw={"width_ratios": [1, 1.15]})
-        ax1.plot([0, 1], [0, 1], ls=(0, (4, 4)), lw=0.9, color="#888888", zorder=2)
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.9, 3.25), gridspec_kw={"width_ratios": [1, 1.1]})
+        ax1.plot([0, 1], [0, 1], ls=(0, (3, 3)), lw=0.9, color=plotstyle.FAINT, zorder=1)
         ax1.plot(
             [p[0] for p in pts],
             [p[1] for p in pts],
-            color="#3B7EA1",
-            lw=1.2,
+            color=plotstyle.BLUE,
+            lw=1.6,
             marker="o",
-            ms=4.5,
+            ms=4.8,
             mfc="white",
             mew=1.2,
             zorder=3,
         )
         ax1.set_xlim(0, 1)
         ax1.set_ylim(0, 1)
-        ax1.set_xlabel("stated confidence")
-        ax1.set_ylabel("observed accuracy")
-        ax1.set_title("Reliability", fontsize=10)
+        ax1.set_xticks([0, 0.5, 1.0])
+        ax1.set_yticks([0, 0.5, 1.0])
+        ax1.set_xlabel("Stated confidence")
+        ax1.set_ylabel("Observed accuracy")
+        ax1.grid(color=plotstyle.GRID, lw=0.9)
         ax1.text(
-            0.03,
-            0.94,
-            f"ECE {ece:.1%}\nBrier {brier:.3f}\nmean conf. {sum(confs) / jev_n:.0%}",
-            va="top",
-            ha="left",
-            fontsize=8,
-            color="#444444",
+            0.72,
+            0.66,
+            "perfect calibration",
+            rotation=37,
+            fontsize=7.2,
+            color=plotstyle.MUTED,
+            ha="center",
+            va="center",
         )
-        plotstyle.panel_letter(ax1, "A")
 
         edges = [i / 20 for i in range(21)]
-        ax2.hist(
-            [c for c, o in zip(confs, oks) if o],
-            bins=edges,
-            color="#4E8F5C",
-            alpha=0.85,
-            edgecolor="white",
-            linewidth=0.6,
-            label="correct",
-            zorder=3,
-        )
-        ax2.hist(
-            [c for c, o in zip(confs, oks) if not o],
-            bins=edges,
-            color="#B5443C",
-            alpha=0.85,
-            edgecolor="white",
-            linewidth=0.6,
-            label="wrong",
-            zorder=4,
-        )
-        ax2.set_xlabel("stated confidence")
-        ax2.set_ylabel("questions")
+        for vals_, colour, label in (
+            ([c for c, o in zip(confs, oks) if o], plotstyle.GREEN, "correct"),
+            ([c for c, o in zip(confs, oks) if not o], plotstyle.RED, "wrong"),
+        ):
+            ax2.hist(vals_, bins=edges, color=colour, alpha=0.22, zorder=2)
+            ax2.hist(vals_, bins=edges, histtype="step", lw=1.5, color=colour, label=label, zorder=3)
         ax2.set_xlim(0, 1)
-        ax2.set_title(f"Stated confidence, n = {jev_n}", fontsize=10)
+        ax2.set_ylim(0, ax2.get_ylim()[1] * 1.12)
+        ax2.set_xlabel("Stated confidence")
+        ax2.set_ylabel("Questions")
+        ax2.grid(axis="y", color=plotstyle.GRID, lw=0.9)
+        ax2.grid(axis="x", visible=False)
         ax2.legend(loc="upper left")
-        plotstyle.panel_letter(ax2, "B")
-        fig.tight_layout()
+        for a in (ax1, ax2):
+            a.xaxis.set_major_formatter(lambda v, pos: f"{v:.0%}")
+            a.spines["bottom"].set_color(plotstyle.LIGHT)
+        ax1.yaxis.set_major_formatter(lambda v, pos: f"{v:.0%}")
+        plotstyle.panel_letter(ax1, "A")
+        plotstyle.panel_letter(ax2, "B", x=-0.14)
+        plotstyle.title_block(
+            ax1,
+            "The decision model knows when it is guessing",
+            f"Panel A: accuracy against stated confidence over {jev_n} questions.\n"
+            f"Panel B: where that confidence sits. ECE {ece:.1%}; Brier {brier:.3f}.",
+        )
+        fig.subplots_adjust(wspace=0.30)
         savefig(fig, outdir, "jev_calibration")
 
     if contested:
@@ -363,103 +432,147 @@ def main():
             sum(int(council[q]["judge_raw_correct"]) for q in contested) / cn,
             sum(int(council[q]["judge_correct"]) for q in contested) / cn,
         ]
-        fig, ax = plt.subplots(figsize=(6.8, 2.9))
-        cols = ["#8C8C8C", "#C98A3E", "#7E6BA8", "#4E8F5C"]
+        fig, ax = plt.subplots(figsize=(6.9, 3.1))
+        cols = [plotstyle.GRAY, plotstyle.ORANGE, plotstyle.PURPLE, plotstyle.GREEN]
         yy = list(range(len(names)))
         for i, (v, c) in enumerate(zip(vals, cols)):
             lo, hi = wilson(int(round(v * cn)), cn)
-            ax.plot([lo, hi], [i, i], color=c, lw=1.6, alpha=0.55, solid_capstyle="round", zorder=2)
-            ax.scatter([v], [i], s=46, color=c, edgecolor="white", linewidth=0.7, zorder=3)
-            ax.text(hi + 0.004, i, f"{v:.1%}", va="center", ha="left", fontsize=8, color="#333333")
+            highlight = names[i] == "council"
+            ax.plot(
+                [lo, hi],
+                [i, i],
+                color=c,
+                lw=2.0 if highlight else 1.5,
+                alpha=0.7 if highlight else 0.5,
+                solid_capstyle="round",
+                zorder=2,
+            )
+            ax.scatter(
+                [v],
+                [i],
+                s=64 if highlight else 40,
+                color=c,
+                edgecolor="white",
+                linewidth=0.9,
+                zorder=3,
+            )
+            ax.text(
+                1.012,
+                i,
+                f"{v:.1%}",
+                transform=ax.get_yaxis_transform(),
+                va="center",
+                ha="left",
+                fontsize=8.2,
+                color=plotstyle.INK if highlight else plotstyle.MUTED,
+                fontweight="bold" if highlight else "normal",
+                clip_on=False,
+            )
         ax.set_yticks(yy, names)
-        ax.invert_yaxis()
+        for tick in ax.get_yticklabels():
+            if tick.get_text() == "council":
+                tick.set_fontweight("bold")
+        ax.set_ylim(len(names) - 0.5, -0.5)
         ax.set_xlim(0.76, 0.94)
+        ax.set_xticks([0.76, 0.80, 0.84, 0.88, 0.92])
         ax.xaxis.set_major_formatter(lambda v, pos: f"{v:.0%}")
-        ax.grid(axis="x")
+        ax.grid(axis="x", color=plotstyle.GRID, lw=0.9)
         ax.grid(axis="y", visible=False)
         ax.tick_params(axis="y", length=0)
-        ax.spines["left"].set_visible(False)
-        ax.set_xlabel("Accuracy on the contested subset, 95% Wilson intervals")
-        ax.set_title(f"Questions where the panel disagreed, n = {cn}")
+        ax.spines["bottom"].set_color(plotstyle.LIGHT)
+        ax.set_xlabel("Accuracy on the contested subset, with 95% Wilson intervals")
+        plotstyle.title_block(
+            ax,
+            f"The {cn} questions where the panel disagreed",
+            "The council gains 3.3 points over the best single model; outside\n"
+            "this 21.5% of the bank it changes almost nothing.",
+        )
         savefig(fig, outdir, "council_contested")
 
     wrong_drafts = flips.get("corrected", 0) + flips.get("changed_wrong", 0) + flips.get("unchanged_wrong", 0)
     right_drafts = flips.get("unchanged_correct", 0) + flips.get("broken", 0)
     rows = [
         (
-            f"draft wrong ({wrong_drafts:,})",
+            f"Draft was wrong  ({wrong_drafts:,})",
             [
-                ("corrected", flips.get("corrected", 0), "#3E7C57"),
-                ("changed, still wrong", flips.get("changed_wrong", 0), "#C98A3E"),
-                ("unchanged, wrong", flips.get("unchanged_wrong", 0), "#B9B9B9"),
+                ("corrected", flips.get("corrected", 0), plotstyle.GREEN, "white"),
+                ("changed, still wrong", flips.get("changed_wrong", 0), plotstyle.ORANGE, "white"),
+                ("unchanged, wrong", flips.get("unchanged_wrong", 0), plotstyle.LIGHT, plotstyle.INK),
             ],
         ),
         (
-            f"draft correct ({right_drafts:,})",
+            f"Draft was correct  ({right_drafts:,})",
             [
-                ("unchanged, correct", flips.get("unchanged_correct", 0), "#CFE3D3"),
-                ("broken by review", flips.get("broken", 0), "#B5443C"),
+                ("unchanged, correct", flips.get("unchanged_correct", 0), "#B4CFC9", plotstyle.INK),
+                ("broken by review", flips.get("broken", 0), plotstyle.RED, "white"),
             ],
         ),
     ]
-    fig, ax = plt.subplots(figsize=(8.6, 2.9))
+    fig, ax = plt.subplots(figsize=(7.8, 2.35))
     seen = {}
     for y, (group, parts) in enumerate(rows):
-        total_g = sum(v for _, v, _ in parts)
-        left = 0
-        for label, v, colour in parts:
+        total_g = sum(v for _, v, _, _ in parts)
+        left = 0.0
+        for label, v, colour, ink in parts:
             share = v / total_g if total_g else 0
-            if share:
-                seen.setdefault(label, colour)
-                ax.barh([y], [share], left=left, color=colour, height=0.52, zorder=3)
-                txt = f"{v:,} ({share:.1%})"
-                if share >= 0.09:
-                    ax.text(
-                        left + share / 2,
-                        y,
-                        txt,
-                        ha="center",
-                        va="center",
-                        fontsize=9,
-                        color="white" if colour in ("#B5443C", "#3E7C57") else "#222222",
-                        weight="bold",
-                    )
-                else:
-                    at_right = left + share / 2 > 0.85
-                    ax.text(
-                        left + share - 0.012 if at_right else left + share / 2,
-                        y + 0.30,
-                        txt,
-                        ha="right" if at_right else "center",
-                        va="bottom",
-                        fontsize=7.5,
-                        color="#222222",
-                        clip_on=False,
-                    )
-                left += share
+            if not share:
+                continue
+            seen.setdefault(label, colour)
+            ax.barh([y], [share], left=left, color=colour, height=0.46, zorder=3)
+            txt = f"{v:,}  ({share:.1%})"
+            if share >= 0.12:
+                ax.text(
+                    left + share / 2,
+                    y,
+                    txt,
+                    ha="center",
+                    va="center",
+                    fontsize=8.6,
+                    color=ink,
+                    fontweight="bold" if label != "unchanged, wrong" else "normal",
+                )
+            else:
+                ax.text(
+                    left + share / 2,
+                    y + 0.27,
+                    txt,
+                    ha="center",
+                    va="bottom",
+                    fontsize=7.4,
+                    color=plotstyle.MUTED,
+                    clip_on=False,
+                )
+            left += share
+
     ax.set_yticks([0, 1], [g for g, _ in rows])
-    ax.set_ylim(-0.55, 1.55)
-    ax.set_xlim(0, 1.005)
+    ax.set_ylim(-0.5, 1.5)
+    ax.set_xlim(0, 1.0)
+    ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
     ax.xaxis.set_major_formatter(lambda v, pos: f"{v:.0%}")
-    ax.set_xlabel("share of drafts in each group")
-    ax.grid(axis="x")
+    ax.set_xlabel("Share of drafts in each group")
+    ax.grid(axis="x", color=plotstyle.GRID, lw=0.9)
     ax.grid(axis="y", visible=False)
     ax.tick_params(axis="y", length=0)
-    ax.spines["left"].set_visible(False)
+    ax.spines["bottom"].set_color(plotstyle.LIGHT)
+
     handles = [plt.Rectangle((0, 0), 1, 1, color=c) for c in seen.values()]
     ax.legend(
         handles,
         list(seen),
-        loc="upper center",
-        bbox_to_anchor=(0.5, -0.34),
+        loc="upper left",
+        bbox_to_anchor=(0.0, -0.30),
         ncol=5,
         frameon=False,
-        fontsize=7.5,
-        handlelength=1.2,
+        handlelength=1.1,
         handleheight=0.9,
-        columnspacing=1.2,
+        columnspacing=1.1,
     )
-    ax.set_title(f"Fate of {wrong_drafts + right_drafts:,} draft/revision pairs", fontsize=10.5)
+    plotstyle.title_block(
+        ax,
+        "What the review step does to a draft",
+        f"It repairs {flips.get('corrected', 0):,} wrong drafts and breaks {flips.get('broken', 0):,} right ones:\n"
+        f"a net \u2212{abs(flips.get('corrected', 0) - flips.get('broken', 0))} answers before adjudication.",
+    )
     savefig(fig, outdir, "council_review_flips")
 
     bank_by_module = {council[q]["module"]: council[q]["bank"] for q in council}
@@ -486,53 +599,99 @@ def main():
                 cells.append(sum(1 for q in qs if drafts[q].get(full_of[m]) == council[q]["answer"]) / len(qs))
         grid.append(cells)
 
-    grid_t = [list(col) for col in zip(*grid)]
-    from matplotlib.colors import LinearSegmentedColormap
+    # one row per module, one dot per model: the heatmap packed 210 labels
+    # into the same space and hid the within-module spread, which is the point
+    col = {mod: i for i, mod in enumerate(modules)}
 
-    cmap = LinearSegmentedColormap.from_list("seq_teal", ["#F7F9F8", "#CFE3DF", "#7FB3A8", "#3E7C74", "#1F4E57"])
-    fig, ax = plt.subplots(figsize=(8.0, 6.1))
-    im = ax.imshow(grid_t, cmap=cmap, vmin=0.55, vmax=1.0, aspect="auto")
-    ax.set_xticks(range(len(order)), order, rotation=42, ha="right", fontsize=8)
-    ax.set_yticks(range(len(modules)), [mod_label(m) for m in modules], fontsize=8.2)
-    for i in range(len(modules)):
-        for j in range(len(order)):
-            v = grid_t[i][j]
-            if not math.isnan(v):
-                ax.text(
-                    j,
-                    i,
-                    f"{v:.0%}",
-                    ha="center",
-                    va="center",
-                    fontsize=6.6,
-                    color="white" if v >= 0.86 else "#2A3A3A",
-                )
-    ax.set_xticks([x - 0.5 for x in range(1, len(order))], minor=True)
-    ax.set_yticks([y - 0.5 for y in range(1, len(modules))], minor=True)
-    ax.grid(which="minor", color="white", linewidth=1.3, linestyle="-")
-    ax.grid(which="major", visible=False)
-    ax.tick_params(which="both", length=0)
-    for spine in ax.spines.values():
-        spine.set_visible(False)
-    bank = {council[q]["module"]: council[q]["bank"] for q in council}
-    n_cathsap = sum(1 for m in modules if bank.get(m) == "cathsap")
-    ax.axhline(n_cathsap - 0.5, color="#222222", lw=1.3)
-    ax.axvline(len(order) - 1.5, color="#222222", lw=1.3)
-    ax.text(len(order) - 0.16, (n_cathsap - 1) / 2, "CATHSAP", rotation=90, va="center", ha="center", fontsize=7, color="#777777")
-    ax.text(
-        len(order) - 0.35,
-        n_cathsap + (len(modules) - n_cathsap - 1) / 2,
-        "ACCSAP",
-        rotation=90,
-        va="center",
-        ha="center",
-        fontsize=7,
-        color="#777777",
+    def acc(name, mod):
+        return grid[order.index(name)][col[mod]]
+
+    llm_names = [short(m) for m, _ in singles_sorted]
+    jitter = [(-1 + 2 * k / (len(llm_names) - 1)) * 0.19 for k in range(len(llm_names))]
+    n_of_bank = {b: sum(1 for q in ids if council[q]["bank"] == b) for b in ("cathsap", "accsap")}
+
+    def panel(ax, mods, caption):
+        ys = list(range(len(mods)))
+        for y, mod in zip(ys, mods):
+            vs = [acc(nm, mod) for nm in llm_names]
+            vs = [v for v in vs if not math.isnan(v)]
+            ax.plot([min(vs), max(vs)], [y, y], color=plotstyle.LIGHT, lw=3.6, solid_capstyle="round", zorder=1)
+            for k, nm in enumerate(llm_names):
+                v = acc(nm, mod)
+                if not math.isnan(v):
+                    ax.scatter([v], [y + jitter[k]], s=12, color=plotstyle.GRAY, alpha=0.6, linewidth=0, zorder=2)
+            mean = sum(vs) / len(vs)
+            ax.plot([mean, mean], [y - 0.30, y + 0.30], color=plotstyle.MUTED, lw=1.2, zorder=3)
+            ax.scatter(
+                [acc("council", mod)],
+                [y],
+                s=64,
+                color=plotstyle.GREEN,
+                edgecolor="white",
+                linewidth=0.9,
+                zorder=4,
+            )
+            ax.text(
+                1.015,
+                y,
+                f"{acc('council', mod):.0%}",
+                va="center",
+                ha="left",
+                fontsize=7.6,
+                color=plotstyle.INK,
+                clip_on=False,
+            )
+        ax.set_yticks(ys, [f"{mod_label(m)}  ({sum(1 for q in ids if council[q]['module'] == m)})" for m in mods])
+        ax.set_ylim(-0.75, len(mods) + 0.45)
+        ax.tick_params(axis="y", length=0)
+        ax.grid(axis="x", color=plotstyle.GRID, lw=0.9)
+        ax.grid(axis="y", visible=False)
+        ax.spines["bottom"].set_color(plotstyle.LIGHT)
+        ax.text(
+            0.004,
+            0.995,
+            caption,
+            transform=ax.transAxes,
+            ha="left",
+            va="top",
+            fontsize=8.4,
+            fontweight="bold",
+            color=plotstyle.MUTED,
+        )
+
+    all_v = [acc(nm, m) for nm in llm_names for m in modules]
+    lo, hi = min(all_v), 1.0
+    cat_mods = sorted((m for m in modules if bank_by_module[m] == "cathsap"), key=lambda m: acc("council", m))
+    acc_mods = sorted((m for m in modules if bank_by_module[m] == "accsap"), key=lambda m: acc("council", m))
+
+    fig, (ax_top, ax_bot) = plt.subplots(
+        2,
+        1,
+        sharex=True,
+        figsize=(7.6, 6.9),
+        gridspec_kw={"height_ratios": [len(cat_mods), len(acc_mods)], "hspace": 0.16},
     )
-    cb = fig.colorbar(im, ax=ax, label="accuracy", shrink=0.62, pad=0.075)
-    cb.outline.set_linewidth(0.4)
-    cb.ax.tick_params(labelsize=7, length=2)
-    ax.set_title(f"Accuracy by module and strategy (n = {n})", fontsize=10.5)
+    panel(ax_top, cat_mods, f"CATHSAP · interventional · {n_of_bank['cathsap']} questions")
+    panel(ax_bot, acc_mods, f"ACCSAP · general · {n_of_bank['accsap']} questions")
+
+    ax_bot.set_xlim(max(0.0, math.floor(lo * 20) / 20 - 0.01), 1.006)
+    ax_bot.xaxis.set_major_formatter(lambda v, pos: f"{v:.0%}")
+    ax_bot.set_xlabel("Accuracy on the module's questions")
+    ax_top.tick_params(axis="x", labelbottom=False)
+    ax_top.spines["bottom"].set_visible(False)
+
+    handles = [
+        plt.Line2D([], [], marker="o", ls="", color=plotstyle.GRAY, ms=4.5, label="single model"),
+        plt.Line2D([], [], marker="|", ls="", color=plotstyle.MUTED, ms=10, mew=1.4, label="panel mean"),
+        plt.Line2D([], [], marker="o", ls="", color=plotstyle.GREEN, ms=7, label="council"),
+    ]
+    ax_bot.legend(handles=handles, loc="lower left", ncol=1, borderaxespad=0.7)
+    plotstyle.title_block(
+        ax_top,
+        "Accuracy by module, one dot per model",
+        "Modules ordered by council accuracy within bank. Where the panel is weak,\n"
+        "it is weak across models: the dots rise and fall together.",
+    )
     savefig(fig, outdir, "council_by_module")
 
     print(f"\nwrote outputs/council_summary.csv and figures to {outdir}/")

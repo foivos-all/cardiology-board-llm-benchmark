@@ -83,26 +83,20 @@ for p in pts:
     if p["label"] == "gpt-6-luna":
         ax.annotate(
             "gpt-6-luna", (p["cost"], 100 * p["acc"]), textcoords="offset points",
-            xytext=(8, -3), fontsize=7.5, color=ps.INK,
-        )
-    if p["label"] == "gpt-6.1-sol":
-        ax.annotate(
-            "best single model", (p["cost"], 100 * p["acc"]),
-            textcoords="offset points", xytext=(-3, 9), ha="center", va="bottom", fontsize=7.5, color=ps.INK,
+            xytext=(9, -3), fontsize=7.5, color=ps.INK,
         )
 
-ax.axhline(95.7, color=ps.INK, ls=(0, (4, 4)), lw=0.8, zorder=1)
-
+best_single = max((p for p in pts if p["family"] == "single"), key=lambda p: p["acc"])
+ax.axhline(100 * best_single["acc"], color=ps.FAINT, ls=(0, (4, 4)), lw=0.9, zorder=1)
 ax.text(
-    1.05e-5,
-    99.3,
-    "The eight single models span 85–96% at costs differing 60×.\n"
-    "The council adds 0.6 points for 36× the best model's cost.",
-    fontsize=7.8,
-    color=ps.INK,
-    va="top",
-    ha="left",
-    linespacing=1.5,
+    0.995,
+    100 * best_single["acc"] + 0.35,
+    "best single model",
+    transform=ax.get_yaxis_transform(),
+    ha="right",
+    va="bottom",
+    fontsize=7.2,
+    color=ps.MUTED,
 )
 
 handles = [
@@ -127,9 +121,15 @@ ax.legend(
 ax.set_xscale("log")
 ax.set_xlim(1e-5, 2e-1)
 ax.set_ylim(76, 100.5)
-ax.set_xlabel("cost per correct answer (USD, log scale)")
-ax.set_ylabel("accuracy (%)")
-ax.set_title("Accuracy plateaus where cost keeps rising")
+ax.set_xlabel("Cost per correct answer (USD, log scale)")
+ax.set_ylabel("Accuracy")
+ax.yaxis.set_major_formatter(lambda v, pos: f"{v:.0f}%")
+ps.title_block(
+    ax,
+    "Accuracy plateaus where cost keeps rising",
+    "Each point is a strategy. The eight single models span 85–96% at costs that\n"
+    "differ 60-fold; the council adds 0.6 points for 36× the best model's cost.",
+)
 ps.save(fig, OUT, "cost_vs_accuracy")
 
 print("wrote outputs/figures/cost_vs_accuracy.{png,pdf}")

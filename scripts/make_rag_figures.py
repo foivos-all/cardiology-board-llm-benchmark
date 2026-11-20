@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import numpy as np
+from matplotlib.lines import Line2D
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -61,22 +61,39 @@ for m in models:
 ps.apply()
 
 # ---------- figure 1: dumbbell ----------
-fig, ax = plt.subplots(figsize=(6.6, 3.4))
-y = np.arange(len(rows))[::-1]
+fig, ax = plt.subplots(figsize=(7.2, 3.6))
+y = list(range(len(rows)))[::-1]
 for yy, (m, n, b, g, p) in zip(y, rows):
     ba, ga = 100 * b / n, 100 * g / n
-    ax.plot([ba, ga], [yy, yy], color=ps.LIGHT, lw=2.2, zorder=1, solid_capstyle="round")
-    ax.scatter(ba, yy, s=42, color=ps.BLUE, zorder=3, label="no retrieval" if yy == y[0] else None)
-    ax.scatter(ga, yy, s=42, color=ps.RED, zorder=3, label="retrieval" if yy == y[0] else None)
+    ax.plot([ba, ga], [yy, yy], color=ps.LIGHT, lw=3.2, zorder=1, solid_capstyle="round")
+    ax.scatter(ba, yy, s=46, color=ps.BLUE, zorder=3, edgecolor="white", linewidth=0.8)
+    ax.scatter(ga, yy, s=46, color=ps.RED, zorder=3, edgecolor="white", linewidth=0.8)
     star = "*" if p < 0.05 else ""
-    ax.text(max(ba, ga) + 0.35, yy, f"{ga - ba:+.1f}{star}", va="center", fontsize=7.5, color=ps.INK)
+    delta = f"{ga - ba:+.1f}".replace("-", "\u2212")
+    ax.text(99.2, yy, f"{delta}{star}", va="center", ha="left", fontsize=7.6, color=ps.INK)
 
 ax.set_yticks(y)
 ax.set_yticklabels(labels)
-ax.set_xlabel("accuracy (%)")
-ax.set_xlim(78, 99)
-ax.set_title("Retrieval lowers accuracy for six of eight models")
-ax.legend(loc="lower right", ncol=1)
+ax.tick_params(axis="y", length=0)
+ax.set_xlabel("Accuracy on the same questions")
+ax.set_xlim(78, 101.6)
+ax.set_xticks([80, 85, 90, 95])
+ax.xaxis.set_major_formatter(lambda v, pos: f"{v:.0f}%")
+ax.text(99.2, len(rows) - 0.15, "change", ha="left", va="bottom", fontsize=7.4, color=ps.MUTED)
+handles = [
+    Line2D([], [], marker="o", ls="", color=ps.BLUE, ms=6, label="no retrieval"),
+    Line2D([], [], marker="o", ls="", color=ps.RED, ms=6, label="retrieval"),
+]
+ax.legend(handles=handles, loc="upper left", ncol=1, borderaxespad=0.7)
+ax.grid(axis="x", color=ps.GRID, lw=0.9)
+ax.grid(axis="y", visible=False)
+ax.spines["bottom"].set_color(ps.LIGHT)
+ps.title_block(
+    ax,
+    "Retrieval lowers accuracy for six of eight models",
+    "Paired on the same questions; the label is the change in percentage points.\n"
+    "Asterisks mark p < 0.05 by the exact McNemar test.",
+)
 ps.save(fig, OUT, "rag_delta_by_model")
 
 # ---------- figure 2: distribution ----------
@@ -93,21 +110,43 @@ ks = list(range(9))
 bvals = [sum(1 for v in cb.values() if v == k) for k in ks]
 rvals = [sum(1 for v in cr.values() if v == k) for k in ks]
 
-fig, ax = plt.subplots(figsize=(6.6, 3.0))
-x = np.arange(len(ks))
-w = 0.38
-ax.bar(x - w / 2, bvals, w, color=ps.BLUE, label="no retrieval")
-ax.bar(x + w / 2, rvals, w, color=ps.RED, label="retrieval")
-ax.set_xticks(x)
-ax.set_xticklabels([str(k) for k in ks])
-ax.set_xlabel("number of the eight models answering correctly")
-ax.set_ylabel("questions")
-ax.set_title("Retrieval shifts questions out of unanimous agreement")
-ax.legend()
-for xi, (b, r) in enumerate(zip(bvals, rvals)):
-    if b > 60 or r > 60:
-        ax.text(xi - w / 2, b + 12, str(b), ha="center", fontsize=7, color=ps.INK)
-        ax.text(xi + w / 2, r + 12, str(r), ha="center", fontsize=7, color=ps.INK)
+fig, ax = plt.subplots(figsize=(7.0, 3.4))
+ys = ks[::-1]
+for yy, b, r in zip(ys, bvals, rvals):
+    d = r - b
+    colour = ps.RED if d < 0 else ps.BLUE
+    ax.barh([yy], [d], color=colour, height=0.62, zorder=3)
+    txt = f"{d:+d}  ({b} \u2192 {r})".replace("-", "\u2212")
+    if abs(d) >= 30:
+        ax.text(d / 2, yy, txt, va="center", ha="center", fontsize=8.0, color="white", fontweight="bold")
+    else:
+        left = d < 0
+        ax.text(
+            d - 1.6 if left else d + 1.6,
+            yy,
+            txt,
+            va="center",
+            ha="right" if left else "left",
+            fontsize=7.6,
+            color=ps.INK,
+        )
+
+ax.axvline(0, color=ps.MUTED, lw=1.0, zorder=4)
+ax.set_yticks(ys, [f"{k} of 8" for k in ks])
+ax.set_ylim(-0.6, 8.6)
+ax.set_xlim(-96, 78)
+ax.set_xlabel("Change in the number of questions at each level of agreement")
+ax.grid(axis="x", color=ps.GRID, lw=0.9)
+ax.grid(axis="y", visible=False)
+ax.tick_params(axis="y", length=0)
+ax.tick_params(axis="x", length=0)
+ax.spines["bottom"].set_visible(False)
+ps.title_block(
+    ax,
+    "Retrieval breaks up unanimous agreement",
+    f"Each bar is retrieval minus no retrieval. It costs {abs(rvals[8] - bvals[8])} questions\n"
+    f"that all eight models had right and adds {rvals[7] - bvals[7]} at seven of eight.",
+)
 ps.save(fig, OUT, "rag_item_distribution")
 
 print("baseline per-item counts:", dict(zip(ks, bvals)))
