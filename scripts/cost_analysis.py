@@ -357,6 +357,79 @@ with open(f"{OUT}/cost_per_correct.csv", "w", newline="", encoding="utf-8") as f
     w.writeheader()
     w.writerows(rows)
 
+# ------------------------------------------------------------- cost by bank
+# The abstract compares accuracy and cost between the two banks. Same
+# arithmetic as the single-model rows above, split by the council file's bank
+# label. Only the eight LLMs: Jev is billed separately and is not a candidate.
+bank_cost = {}
+for q in IDS:
+    b = council[q]["bank"]
+    a = bank_cost.setdefault(b, {"items": 0, "usd": 0.0, "ok": 0, "calls": 0})
+    a["items"] += 1
+    a["ok"] += sum(draft_ok[q][m] for m in RESPONDERS)
+    a["calls"] += len(RESPONDERS)
+    a["usd"] += sum(single_cost(q, m) for m in RESPONDERS)
+
+with open(f"{OUT}/cost_by_bank.csv", "w", newline="", encoding="utf-8") as f:
+    w = csv.DictWriter(
+        f, fieldnames=["bank", "items", "llm_answers", "usd_total", "correct", "usd_per_correct"]
+    )
+    w.writeheader()
+    for b, a in sorted(bank_cost.items()):
+        w.writerow(
+            {
+                "bank": b,
+                "items": a["items"],
+                "llm_answers": a["calls"],
+                "usd_total": round(a["usd"], 4),
+                "correct": a["ok"],
+                "usd_per_correct": round(a["usd"] / a["ok"], 7),
+            }
+        )
+
+print("\ncost per correct answer by bank (eight LLMs, baselines):")
+for b, a in sorted(bank_cost.items()):
+    print(
+        f"  {b:8s} {a['items']:4d} items  ${a['usd']:5.2f}  "
+        f"{a['ok']:5d}/{a['calls']:5d} correct  ${a['usd'] / a['ok']:.6f} per correct"
+    )
+
+# Per-model, per-bank cost, so the claim that the bank cost difference changes
+# direction across models is reproducible rather than asserted.
+model_bank = []
+for m in RESPONDERS:
+    for b in ("accsap", "cathsap"):
+        qs = [q for q in IDS if council[q]["bank"] == b]
+        ok = sum(draft_ok[q][m] for q in qs)
+        usd = sum(single_cost(q, m) for q in qs)
+        model_bank.append(
+            {
+                "model": pr.short(m),
+                "bank": b,
+                "items": len(qs),
+                "correct": ok,
+                "usd_total": round(usd, 6),
+                "usd_per_correct": round(usd / ok, 8) if ok else "",
+            }
+        )
+
+with open(f"{OUT}/cost_by_model_bank.csv", "w", newline="", encoding="utf-8") as f:
+    w = csv.DictWriter(
+        f,
+        fieldnames=["model", "bank", "items", "correct", "usd_total", "usd_per_correct"],
+    )
+    w.writeheader()
+    w.writerows(model_bank)
+
+print("\nper-model cost per correct answer, ACCSAP vs CATHSAP:")
+for m in RESPONDERS:
+    a = next(r for r in model_bank if r["model"] == pr.short(m) and r["bank"] == "accsap")
+    c = next(r for r in model_bank if r["model"] == pr.short(m) and r["bank"] == "cathsap")
+    print(
+        f"  {pr.short(m):24s} ${a['usd_per_correct']:.6f}  ${c['usd_per_correct']:.6f}  "
+        f"{'lower on CATHSAP' if c['usd_per_correct'] < a['usd_per_correct'] else 'higher on CATHSAP'}"
+    )
+
 print(
     f"\n{'strategy':46s} {'n':>4s} {'calls':>6s} {'total':>9s} {'/item':>9s} {'acc':>7s} {'/correct':>9s}"
 )
