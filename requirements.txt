@@ -1,6 +1,9 @@
 litellm
 pyyaml
 pandas
+numpy
+scipy
+matplotlib
 python-dotenv
 pymupdf
 qdrant-client

@@ -29,6 +29,7 @@ number.
 - `src/retrieval.py` — Qdrant top-k retrieval
 - `src/voting.py` — majority vote, tie rule and unanimity, used by every table
 - `src/pricing.py` — the single price table used by the cost analysis
+- `src/plotstyle.py` — the shared figure theme: font stack, palette, title block, save helper
 - `src/mcq_analysis.py` — single-model accuracy, Wilson intervals, per-module heatmap
 - `src/council_analysis.py` — council vs best single / majority / judge-only / oracle, agreement strata, McNemar, review flips, figures
 - `src/analysis.py` — accuracy summary for the open-ended mode
@@ -38,7 +39,11 @@ number.
 - `scripts/check_retrieval.py` — inspect retrieved passages on real items
 - `scripts/select_pilot.py` — stratified pilot subset
 - `scripts/compare_rag.py` — paired baseline-vs-retrieval comparison
-- `scripts/cost_analysis.py` / `scripts/make_cost_figure.py` — cost per correct answer
+- `scripts/domain_analysis.py` — ACCSAP-vs-CATHSAP comparison for the abstract:
+  Wilson intervals, exact McNemar, module-clustered and model-adjusted effects
+- `scripts/make_domain_figures.py` — figures for the bank comparison: accuracy by model and bank, accuracy by module, accuracy against cost per correct answer
+- `scripts/make_rag_figures.py` — figures for the retrieval arm: paired per-model accuracy and the per-item agreement distribution
+- `scripts/cost_analysis.py` / `scripts/make_cost_figure.py` — cost per correct answer, overall and by question bank
 - `scripts/estimate_cost.py` — pre-run cost estimate at live prices
 - `scripts/rag_spend.py` — reconcile reconstructed spend against provider totals
 
@@ -168,9 +173,30 @@ python scripts/cost_analysis.py
 python scripts/make_cost_figure.py
 ```
 
+**13. Question-bank comparison.** Recomputes the ACCSAP-vs-CATHSAP numbers used
+in the abstract: accuracy by model and bank with Wilson intervals, exact McNemar
+among the top four overall and within each bank, and the bank effect with
+module-clustered and model-adjusted intervals. Reads the stored results; no API
+calls.
+
+```
+python scripts/domain_analysis.py
+```
+
+**14. Figures.** Draws the figures for the bank comparison from the stored
+results, with no API calls. Writes `accuracy_by_bank`, `accuracy_by_module` and
+`cost_vs_accuracy_models` (PNG and PDF, 300 dpi) to `outputs/figures/`.
+
+```
+python scripts/make_domain_figures.py
+```
+
+The retrieval-arm figures come from `python scripts/make_rag_figures.py`.
+
 ## Expected results
 
-On the 827 analysable items, if everything reproduces:
+On the 827 analysable items (one item, `accsap-m11-q030`, is excluded from all
+analysis tables), if everything reproduces:
 
 | strategy | accuracy |
 |---|---:|
