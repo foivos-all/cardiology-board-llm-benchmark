@@ -17,8 +17,10 @@ Everything else is produced by the commands below.
 
 ## Setup
 
+Requires Python 3.14 (the study used 3.14.6).
+
 ```bash
-python3 -m venv .venv
+python3.14 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env          # then paste an OpenRouter API key into .env
 set -a && . ./.env && set +a  # load the key into the shell before running
