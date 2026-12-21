@@ -1,299 +1,51 @@
+"""Ask every model every question, and record the answer, cost and time.
+
+One call per (model, question). Each model is pinned to one host with no
+fallback. Results are appended to outputs/<tag>/responses.jsonl as each call
+finishes, so an interrupted run resumes without paying twice: a (model,
+question) pair with a stored answer is skipped, one that only has an error is
+tried again.
+
+Per call it records the reply and the letter read from it, the key and whether
+it matched, the host that actually answered, the tokens (including hidden
+reasoning tokens) and the cost OpenRouter charged, and three timings:
+our wall-clock time for the attempt that succeeded, and OpenRouter's time to
+first token and generation time for the same call.
+
+Usage:
+  python src/pipeline.py --tag run1                  full run
+  python src/pipeline.py --tag rag --rag             with retrieved passages
+  python src/pipeline.py --tag pilot --sample 20     10 text + 10 figure questions
+  python src/pipeline.py --tag run1 --dry-run        show what would be sent; no calls
+  --models opus,luna    only models whose slug contains one of these
+  --max-spend 50        stop starting new calls once this run has spent $50
+"""
+
 import argparse
-import csv
 import json
+import os
+import random
 import re
+import signal
+import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import urllib.error
+import urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
-import litellm
 
 import config as cfgmod
-import jev
 import prompts
-from retrieval import Retriever, format_context
 
-load_dotenv(override=True)
-
-
-def ask(model_cfg, messages, json_mode=False, _retry=True, _credit_tries=5):
-    kwargs = {}
-    if json_mode:
-        kwargs["response_format"] = {"type": "json_object"}
-    try:
-        resp = litellm.completion(
-            model=model_cfg["model"],
-            messages=messages,
-            temperature=model_cfg["temperature"],
-            max_tokens=model_cfg["max_tokens"],
-            timeout=120,
-            **kwargs,
-        )
-    except Exception as e:
-        if json_mode and _retry and ("response_format" in str(e) or "UnsupportedParams" in type(e).__name__):
-            return ask(model_cfg, messages, json_mode=False, _retry=False, _credit_tries=_credit_tries)
-        if "402" in str(e) or "credits" in str(e):
-            if _credit_tries > 0:
-                wait = min(2 ** (6 - _credit_tries), 30)
-                print(f"402 credit/settle error, retrying in {wait}s ({_credit_tries} left): {str(e)[:120]}")
-                time.sleep(wait)
-                return ask(model_cfg, messages, json_mode, _retry, _credit_tries - 1)
-        raise
-    content = resp.choices[0].message.content
-    if content is None and _retry:
-        return ask({**model_cfg, "max_tokens": model_cfg["max_tokens"] * 4}, messages, json_mode, _retry=False)
-    if content is None:
-        raise RuntimeError(f"Empty response from {model_cfg['model']} even at {model_cfg['max_tokens']} tokens")
-    return content.strip()
+API = "https://openrouter.ai/api/v1"
 
 
-def parse_judge(text):
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```\w*\n?", "", cleaned)
-        cleaned = re.sub(r"\n?```$", "", cleaned).strip()
-    try:
-        data = json.loads(cleaned)
-        return float(data["score"]), str(data.get("rationale", ""))
-    except Exception:
-        return 0.0, text[:500]
-
-
-def load_questions(path):
-    with open(path, newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
-
-
-def parse_answer_rationale(text):
-    letter = extract_letter(text)
-    m = re.search(r"rationale\s*:\s*(.+)", text, re.I | re.S)
-    rationale = re.sub(r"\s+", " ", m.group(1)).strip()[:300] if m else ""
-    return letter, rationale
-
-
-def load_drafts(path):
-    latest = {}
-    for r in load_done(path):
-        latest[(r["id"], r["responder"])] = r
-    drafts = {}
-    for (qid, model), r in latest.items():
-        drafts.setdefault(qid, {})[model] = r.get("reply", "")
-    return drafts
-
-
-def run_council(cfg, questions, run, args, retriever=None):
-    responders = cfgmod.get_responders(cfg)
-    judge_cfg = cfgmod.get_judge(cfg)
-    drafts = load_drafts(run["mcq_graded_path"])
-    out_path = Path(run.get("mcq_council_path", "outputs/mcq_council.csv"))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    context_cache = {}
-
-    def get_context(question):
-        """Reviewers see retrieved context; the judge never does.
-
-        The judge picks between the reviewers' answers, so giving it the same
-        passages they reasoned from would let it re-derive the answer instead of
-        weighing their arguments, and would make the arm look better than it is.
-        """
-        if not retriever:
-            return ""
-        if question not in context_cache:
-            try:
-                context_cache[question] = format_context(retriever.retrieve(question))
-            except Exception as e:
-                print(f"RAG retrieve failed for {question[:40]}..., continuing without context: {e}")
-                context_cache[question] = ""
-        return context_cache[question]
-
-    done = set()
-    if args.resume and out_path.exists():
-        done = {
-            r["id"]
-            for r in csv.DictReader(open(out_path, newline="", encoding="utf-8"))
-            if r.get("latency_total_s") and float(r["latency_total_s"]) >= 0
-        }
-
-    missing = [q["id"] for q in questions if q["id"] not in drafts]
-    todo = [q for q in questions if q["id"] in drafts and q["id"] not in done]
-    print(f"council: {len(todo)} questions to run, {len(done)} already done, {len(missing)} missing drafts")
-
-    def work(q):
-        t0 = time.perf_counter()
-        context = get_context(q["question"])
-        reviews, revised, raw_reviews = [], {}, []
-        for r in responders:
-            draft = drafts[q["id"]].get(r["model"], "")
-            if not draft:
-                continue
-            reviewer = cfgmod.get_reviewer_for(cfg, r["model"])
-            text = ask(reviewer, prompts.reviewer_mcq_messages(q["question"], q["options"], draft, context))
-            letter, rationale = parse_answer_rationale(text)
-            revised[r["model"].rsplit("/", 1)[-1]] = letter
-            reviews.append({"letter": letter, "rationale": rationale, "model": r["model"]})
-            raw_reviews.append(
-                {
-                    "letter": extract_letter(draft),
-                    "rationale": re.sub(r"\s+", " ", draft).strip()[:300],
-                    "model": r["model"],
-                }
-            )
-        jtext = ask(judge_cfg, prompts.judge_mcq_messages(q["question"], q["options"], reviews))
-        jpred, jrat = parse_answer_rationale(jtext)
-        ctext = ask(judge_cfg, prompts.judge_mcq_messages(q["question"], q["options"], raw_reviews))
-        cpred, _ = parse_answer_rationale(ctext)
-        t1 = time.perf_counter()
-        print(f"{q['id']}: council={jpred} raw={cpred} key={q['answer']}")
-        return {
-            "id": q["id"],
-            "bank": q["bank"],
-            "module": q["module"],
-            "answer": q["answer"],
-            "judge_pred": jpred,
-            "judge_correct": int(jpred == q["answer"]),
-            "judge_raw_pred": cpred,
-            "judge_raw_correct": int(cpred == q["answer"]),
-            "revised": json.dumps(revised, ensure_ascii=False),
-            "reviews": json.dumps(
-                [{"model": r["model"].rsplit("/", 1)[-1], "letter": r["letter"], "rationale": r["rationale"]} for r in reviews],
-                ensure_ascii=False,
-            ),
-            "judge_rationale": jrat,
-            "judge_model": judge_cfg["model"],
-            "rag_enabled": int(bool(context)),
-            "context_sources": ",".join(
-                sorted({line.split(")")[0].split("(")[-1] for line in context.split("\n\n") if line.startswith("[")})
-            ),
-            "latency_total_s": round(t1 - t0, 2),
-        }
-
-    import threading
-
-    if retriever and todo:
-        unique = {q["question"] for q in todo}
-        t_pre = time.perf_counter()
-        for question in unique:
-            get_context(question)
-        missing_ctx = sum(1 for v in context_cache.values() if not v)
-        print(
-            f"context: prefetched {len(unique)} questions in {time.perf_counter() - t_pre:.1f}s "
-            f"({missing_ctx} without context)"
-        )
-
-    lock = threading.Lock()
-    mode = "a" if args.resume else "w"
-    with ThreadPoolExecutor(max_workers=8) as ex, open(out_path, mode, newline="", encoding="utf-8") as f:
-        w = None
-        futures = [ex.submit(work, q) for q in todo]
-        for fut in as_completed(futures):
-            rec = fut.result()
-            with lock:
-                if w is None:
-                    w = csv.DictWriter(f, fieldnames=list(rec.keys()))
-                    if f.tell() == 0:
-                        w.writeheader()
-                w.writerow(rec)
-                f.flush()
-
-    rows = [r for r in csv.DictReader(open(out_path, newline="", encoding="utf-8")) if float(r["latency_total_s"]) >= 0]
-    if rows:
-        acc = sum(int(r["judge_correct"]) for r in rows) / len(rows)
-        racc = sum(int(r["judge_raw_correct"]) for r in rows) / len(rows)
-        print(f"\ncouncil n={len(rows)} acc={acc:.1%}  (judge without review: {racc:.1%})")
-        print(f"wrote {out_path}")
-
-
-def run_jev(cfg, questions, run, args):
-    jev_cfg = cfg.get("jev", {})
-    model = jev_cfg.get("model", jev.DEFAULT_MODEL)
-    out_path = Path(run.get("mcq_jev_path", "outputs/mcq_jev.csv"))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    done = set()
-    if args.resume and out_path.exists():
-        done = {
-            r["id"]
-            for r in csv.DictReader(open(out_path, newline="", encoding="utf-8"))
-            if r.get("latency_total_s") and float(r["latency_total_s"]) >= 0
-        }
-    todo = [q for q in questions if q["id"] not in done]
-    print(f"jev: {len(todo)} questions to run, {len(done)} already done (model {model})")
-
-    def work(q):
-        t0 = time.perf_counter()
-        try:
-            res = jev.ask_choice(q["question"], q["options"], model=model)
-            t1 = time.perf_counter()
-            pred = (res["choice"] or "?")[:1].upper() or "?"
-            correct = int(pred == q["answer"])
-            print(f"{q['id']}: jev={pred} key={q['answer']} conf={res['confidence']}")
-            return {
-                "id": q["id"],
-                "bank": q["bank"],
-                "module": q["module"],
-                "answer": q["answer"],
-                "model": res["model"],
-                "pred": pred,
-                "correct": correct,
-                "confidence": res["confidence"],
-                "probabilities": json.dumps(res["probabilities"], ensure_ascii=False),
-                "refused": int(res["refused"]),
-                "cost": res["cost"],
-                "input_tokens": res["input_tokens"],
-                "latency_total_s": round(t1 - t0, 2),
-            }
-        except Exception as e:
-            print(f"FAILED {q['id']} {model}: {e}")
-            return {
-                "id": q["id"],
-                "bank": q["bank"],
-                "module": q["module"],
-                "answer": q["answer"],
-                "model": model,
-                "pred": "?",
-                "correct": 0,
-                "confidence": None,
-                "probabilities": "{}",
-                "refused": 0,
-                "cost": None,
-                "input_tokens": None,
-                "latency_total_s": -1.0,
-            }
-
-    import threading
-
-    lock = threading.Lock()
-    mode = "a" if args.resume else "w"
-    with ThreadPoolExecutor(max_workers=8) as ex, open(out_path, mode, newline="", encoding="utf-8") as f:
-        w = None
-        futures = [ex.submit(work, q) for q in todo]
-        for fut in as_completed(futures):
-            rec = fut.result()
-            with lock:
-                if w is None:
-                    w = csv.DictWriter(f, fieldnames=list(rec.keys()))
-                    if f.tell() == 0:
-                        w.writeheader()
-                w.writerow(rec)
-                f.flush()
-
-    rows = [r for r in csv.DictReader(open(out_path, newline="", encoding="utf-8")) if float(r["latency_total_s"]) >= 0]
-    if rows:
-        acc = sum(int(r["correct"]) for r in rows) / len(rows)
-        cost = sum(float(r["cost"] or 0) for r in rows)
-        lat = sorted(float(r["latency_total_s"]) for r in rows)
-        print(f"\njev n={len(rows)} acc={acc:.1%} cost=${cost:.2f} median={lat[len(lat)//2]:.2f}s")
-        print(f"wrote {out_path}")
-
-
-def load_done(path):
-    if not Path(path).exists():
-        return []
-    with open(path, newline="", encoding="utf-8") as f:
-        return [r for r in csv.DictReader(f) if r.get("latency_total_s") and float(r["latency_total_s"]) >= 0]
-
+# ---------------------------------------------------------------- questions
 
 def load_mcq(path, limit=None):
     with open(path, encoding="utf-8") as f:
@@ -301,309 +53,394 @@ def load_mcq(path, limit=None):
     return qs[:limit] if limit else qs
 
 
+def sample(questions, n, seed=7):
+    """n questions: half text-only, half with figures, each half split evenly between banks."""
+    if n % 4:
+        sys.exit("--sample must be a multiple of 4 (text/figure x ACCSAP/CATHSAP)")
+    rng = random.Random(seed)
+    out = []
+    for with_fig in (False, True):
+        for bank in ("accsap", "cathsap"):
+            pool = [q for q in questions if q["has_image"] == with_fig and q["bank"] == bank]
+            out += rng.sample(pool, n // 4)
+    return out
+
+
+# ---------------------------------------------------------------- answers
+
+STRICT = re.compile(r"^\W*(?:final\s+)?answer\W*:\W*\(?([A-E])\)?\W*$", re.I)
+LENIENT = re.compile(r"answer\W{0,4}(?:is\s*)?[:\-]?\W{0,4}\(?([A-E])\b", re.I)
+
+
 def extract_letter(text):
-    t = text.strip()
-    if re.fullmatch(r"[A-E]", t):
-        return t
-    bold = re.findall(r"\*\*\s*([A-E])\s*\*\*", t)
-    if bold:
-        return bold[-1]
-    marker = re.findall(
-        r"(?:final answer|answer|correct option|correct choice|best answer|the answer is)\s*(?:is|:)?\s*\(?([A-E])\b",
-        t,
-        re.I,
+    """Letter from the reply, and how it was found.
+
+    strict:  the last non-empty line is "Answer: X" (allowing bold, brackets, a full stop)
+    lenient: the last "Answer: X"-like phrase anywhere in the reply
+    none:    no letter; the question counts as answered incorrectly
+    """
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if lines:
+        m = STRICT.match(lines[-1])
+        if m:
+            return m.group(1).upper(), "strict"
+    found = LENIENT.findall(text or "")
+    if found:
+        return found[-1].upper(), "lenient"
+    return "?", "none"
+
+
+# ---------------------------------------------------------------- HTTP
+
+class OutOfCredit(Exception):
+    pass
+
+
+def http(method, url, key, body=None, timeout=60):
+    req = urllib.request.Request(
+        url, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
     )
-    if marker:
-        return marker[-1].upper()
-    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
-    if lines and re.fullmatch(r"[A-E][\.\)]?", lines[-1], re.I):
-        return lines[-1][0].upper()
-    letters = set(re.findall(r"\b([A-E])\b", t.upper()))
-    if len(letters) == 1:
-        return letters.pop()
-    return "?"
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def generation_stats(key, gen_id, tries=6):
+    """OpenRouter's own record of the call: timings, host, native token counts.
+
+    It can take a few seconds to appear after the response, so poll briefly.
+    """
+    for i in range(tries):
+        try:
+            d = http("GET", f"{API}/generation?id={gen_id}", key, timeout=30)["data"]
+            return {
+                "or_latency_ms": d.get("latency"),               # time to first token
+                "or_generation_time_ms": d.get("generation_time"),
+                "or_moderation_latency_ms": d.get("moderation_latency"),
+                "or_provider_name": d.get("provider_name"),
+                "or_total_cost": d.get("total_cost"),
+                "or_native_tokens_prompt": d.get("native_tokens_prompt"),
+                "or_native_tokens_completion": d.get("native_tokens_completion"),
+                "or_native_tokens_reasoning": d.get("native_tokens_reasoning"),
+                "or_num_media_prompt": d.get("num_media_prompt"),
+            }
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                return {"or_stats_error": f"HTTP {e.code}"}
+        except Exception as e:
+            return {"or_stats_error": repr(e)[:200]}
+        time.sleep(1.5 * (i + 1))
+    return {"or_stats_error": "not available"}
+
+
+def ask(key, model, settings, messages):
+    """One call, with retries. Returns (response, attempt seconds, attempt errors)."""
+    body = {
+        "model": model["slug"],
+        "messages": messages,
+        "reasoning": {"effort": settings["reasoning_effort"]},
+        "max_tokens": settings["max_tokens"],
+        "provider": {
+            "only": [model["host"]],
+            "allow_fallbacks": False,
+            # per-model override (DeepSeek only, see config.yaml); everyone else uses the setting
+            "data_collection": model.get("data_collection", settings.get("data_collection", "deny")),
+        },
+        "usage": {"include": True},
+    }
+    errors = []
+    for attempt in range(1, settings["max_attempts"] + 1):
+        wait = min(10 * 2 ** (attempt - 1), 120)       # 10, 20, 40, 80, 120 s
+        t0 = time.perf_counter()
+        try:
+            d = http("POST", f"{API}/chat/completions", key, body, timeout=settings["request_timeout_s"])
+            if "error" in d:
+                raise RuntimeError(json.dumps(d["error"])[:300])
+            return d, time.perf_counter() - t0, errors
+        except urllib.error.HTTPError as e:
+            msg = f"HTTP {e.code}: {e.read()[:4000].decode(errors='replace')}"
+            if e.code == 402:
+                raise OutOfCredit(msg)
+            errors.append(msg)
+            if e.code not in (408, 429, 500, 502, 503, 504):
+                break
+            retry_after = (e.headers or {}).get("Retry-After")
+            if retry_after and retry_after.strip().isdigit():
+                wait = min(max(int(retry_after), wait), 300)   # the host's own hint, if longer
+        except Exception as e:
+            errors.append(repr(e)[:300])
+        if attempt < settings["max_attempts"]:
+            time.sleep(wait * random.uniform(1.0, 1.25))     # jitter (upward only), so throttled calls do not retry in lockstep
+    raise RuntimeError(" | ".join(errors))
+
+
+# ---------------------------------------------------------------- one task
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def work(key, model, q, settings, image_dir, context, sources, tag):
+    base = {
+        "tag": tag, "id": q["id"], "bank": q["bank"], "module": q["module"],
+        "has_figure": q["has_image"], "n_figures": len(q["figures"]) + len(q["option_images"]),
+        "model": model["slug"], "host_requested": model["host"],
+        "data_collection": model.get("data_collection", settings.get("data_collection", "deny")),
+        "reasoning_effort": settings["reasoning_effort"], "max_tokens": settings["max_tokens"],
+        "per_model_concurrency": settings["per_model_concurrency"], "rag": bool(context), "context_sources": sources,
+        "answer": q["answer"],
+    }
+    started = now()
+    t_all = time.perf_counter()
+    try:
+        d, wall, attempt_errors = ask(key, model, settings, prompts.mcq_messages(q, image_dir, context))
+    except OutOfCredit:
+        raise
+    except Exception as e:
+        return {**base, "error": str(e)[:8000], "started_at": started, "finished_at": now(),
+                "total_s": round(time.perf_counter() - t_all, 2)}
+    finished = now()
+    choice = d["choices"][0]
+    msg = choice.get("message") or {}
+    reply = msg.get("content") or ""
+    pred, how = extract_letter(reply)
+    u = d.get("usage") or {}
+    rec = {
+        **base,
+        "pred": pred, "correct": int(pred == q["answer"]), "parse": how,
+        "finish_reason": choice.get("finish_reason"),
+        "native_finish_reason": choice.get("native_finish_reason"),
+        "truncated": choice.get("finish_reason") == "length",
+        "provider": d.get("provider"), "model_returned": d.get("model"), "generation_id": d.get("id"),
+        "prompt_tokens": u.get("prompt_tokens"), "completion_tokens": u.get("completion_tokens"),
+        "reasoning_tokens": (u.get("completion_tokens_details") or {}).get("reasoning_tokens"),
+        "cached_tokens": (u.get("prompt_tokens_details") or {}).get("cached_tokens"),
+        "cost": u.get("cost"),
+        "wall_s": round(wall, 2),                                  # the attempt that succeeded
+        "total_s": round(time.perf_counter() - t_all, 2),          # including retries
+        "attempts": len(attempt_errors) + 1, "attempt_errors": attempt_errors,
+        "started_at": started, "finished_at": finished,
+        "reply": reply, "reasoning": msg.get("reasoning"),
+    }
+    if d.get("id"):
+        rec.update(generation_stats(key, d["id"]))
+    return rec
+
+
+# ---------------------------------------------------------------- run
+
+def load_records(path):
+    if not path.exists():
+        return []
+    out, bad = [], 0
+    with path.open(encoding="utf-8") as f:
+        for ln in f:
+            if not ln.strip():
+                continue
+            try:
+                out.append(json.loads(ln))
+            except json.JSONDecodeError:
+                bad += 1    # a line cut short by a crash mid-write; that call is simply redone
+    if bad:
+        print(f"note: skipped {bad} unreadable line(s) in {path} (cut short by an interruption; those calls will be redone)")
+    return out
+
+
+def summarise(records):
+    latest = {}
+    for r in records:
+        k = (r["model"], r["id"])
+        if "error" not in r or k not in latest:
+            latest[k] = r
+    by_model = defaultdict(list)
+    for r in latest.values():
+        by_model[r["model"]].append(r)
+    print(f"\n{'model':36s} {'done':>5s} {'err':>4s} {'acc':>6s} {'no ans':>6s} {'cut':>4s} {'cost $':>8s} {'med s':>6s}")
+    total = 0.0
+    for m in sorted(by_model):
+        rs = by_model[m]
+        ok = [r for r in rs if "error" not in r]
+        cost = sum(r.get("cost") or 0 for r in ok)
+        total += cost
+        walls = sorted(r["wall_s"] for r in ok)
+        acc = sum(r["correct"] for r in ok) / len(ok) if ok else 0
+        print(f"{m:36s} {len(ok):5d} {len(rs) - len(ok):4d} {acc:6.1%} "
+              f"{sum(r['pred'] == '?' for r in ok):6d} {sum(bool(r['truncated']) for r in ok):4d} "
+              f"{cost:8.2f} {walls[len(walls) // 2] if walls else 0:6.1f}")
+    print(f"total cost on disk for this tag: ${total:.2f}")
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", default="config.yaml")
-    ap.add_argument("--mode", choices=["esc", "mcq", "council", "jev"], default="esc")
-    ap.add_argument("--no-rag", action="store_true")
+    ap.add_argument("--tag", required=True, help="names the run: run1, run2, rag, pilot, ...")
+    ap.add_argument("--rag", action="store_true", help="add retrieved passages to each question")
+    ap.add_argument("--models", default=None, help="comma-separated substrings of model slugs")
+    ap.add_argument("--sample", type=int, default=None, help="stratified sample of N questions (pilot)")
+    ap.add_argument("--ids-file", default=None, help="only the question ids listed in this file")
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--resume", action="store_true", help="skip tasks already successfully graded in the output file")
-    ap.add_argument("--redo-bad", action="store_true", help="re-run pairs whose stored reply yields no extractable letter")
-    ap.add_argument("--rag", action="store_true", help="force guideline retrieval even if rag.enabled is false")
-    ap.add_argument("--ids-file", default=None, help="restrict to question ids listed in this CSV/text file")
-    ap.add_argument("--models", default=None, help="comma-separated substrings to restrict responders, e.g. opus,sol,gemini-3.8")
-    ap.add_argument("--tag", default=None, help="suffix output files, e.g. --tag ragpilot -> outputs/mcq_graded_ragpilot.csv")
+    ap.add_argument("--max-spend", type=float, default=None, help="stop starting new calls past this many dollars")
+    ap.add_argument("--dry-run", action="store_true", help="print the plan and one request; make no calls")
+    ap.add_argument("--status", action="store_true", help="show how far this run has got; make no calls")
     args = ap.parse_args()
 
     cfg = cfgmod.load(args.config)
-    if args.models:
-        pats = [p.strip().lower() for p in args.models.split(",") if p.strip()]
-        keep = [e for e in cfg.get("responders", []) if any(p in e["model"].lower() for p in pats)]
-        if not keep:
-            raise SystemExit(f"no responders matched --models {args.models}")
-        cfg["responders"] = keep
-    responders = cfgmod.get_responders(cfg)
+    settings = cfg["settings"]
     run = cfg["run"]
-    if args.tag:
-        for key in ("raw_path", "graded_path", "mcq_raw_path", "mcq_graded_path", "mcq_council_path", "mcq_jev_path"):
-            if key in run:
-                p = Path(run[key])
-                run[key] = str(p.with_name(f"{p.stem}_{args.tag}{p.suffix}"))
-        print(f"tag: {args.tag} -> {run['mcq_graded_path']}")
-    print(f"panel: {', '.join(r['model'].rsplit('/', 1)[-1] for r in responders)}")
+    models = cfgmod.get_models(cfg, [p.strip().lower() for p in args.models.split(",")] if args.models else None)
+    if not models:
+        sys.exit(f"no models matched --models {args.models}")
+    image_dir = Path(run["image_dir"])
 
-    allowed = None
+    questions = load_mcq(run["mcq_path"])
     if args.ids_file:
-        allowed = {
-            line.split(",")[0].strip()
-            for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.startswith("id,")
-        }
-        print(f"ids-file: {len(allowed)} ids")
+        keep = {ln.split(",")[0].strip() for ln in Path(args.ids_file).read_text().splitlines() if ln.strip()}
+        questions = [q for q in questions if q["id"] in keep]
+    if args.sample:
+        questions = sample(questions, args.sample)
+    if args.limit:
+        questions = questions[: args.limit]
 
-    def take(qs):
-        qs = [q for q in qs if allowed is None or q["id"] in allowed]
-        return qs[: args.limit] if args.limit else qs
+    out_dir = Path(run["out_dir"]) / args.tag
+    out_path = out_dir / "responses.jsonl"
+    existing = load_records(out_path)
+    done = {(r["model"], r["id"]) for r in existing if "error" not in r}
+    # question-major order: a partial run covers every model evenly, and load is spread over hosts
+    tasks = [(m, q) for q in questions for m in models if (m["slug"], q["id"]) not in done]
 
-    if args.no_rag:
-        rag_cfg = None
-    elif args.rag:
-        rag_cfg = cfg.get("rag")
-        if not rag_cfg:
-            raise SystemExit("--rag given but config has no rag block")
-    else:
-        rag_cfg = cfgmod.get_rag(cfg)
-    retriever = None
-    if rag_cfg:
-        try:
-            retriever = Retriever(rag_cfg)
-            print(f"rag: {rag_cfg.get('collection')} top-{rag_cfg.get('top_k', 5)}")
-        except Exception as e:
-            if args.rag:
-                raise SystemExit(f"RAG requested but unavailable: {e}")
-            print(f"RAG unavailable, continuing without context: {e}")
-            retriever = None
-    else:
-        print("rag: off")
+    n_fig = sum(q["has_image"] for q in questions)
+    print(f"tag {args.tag} -> {out_path}")
+    print(f"questions {len(questions)} ({len(questions) - n_fig} text-only, {n_fig} with figures) x "
+          f"{len(models)} models; {len(done)} already done; {len(tasks)} calls to make")
+    print(f"reasoning {settings['reasoning_effort']}, max_tokens {settings['max_tokens']}, "
+          f"{settings['per_model_concurrency']} parallel calls per model, rag {'on' if args.rag else 'off'}, "
+          f"max spend {'$%.2f' % args.max_spend if args.max_spend else 'none'}")
 
-    if args.mode == "jev":
-        run_jev(cfg, take(load_mcq(run["mcq_path"])), run, args)
+    if args.status:
+        current = {m["slug"] for m in models}
+        errors_only = {(r["model"], r["id"]) for r in existing if "error" in r and r["model"] in current} - done
+        left = defaultdict(int)
+        for m, _ in tasks:
+            left[m["slug"]] += 1
+        print(f"\nprogress: {len(done)} of {len(done) + len(tasks)} calls answered "
+              f"({len(done) / max(1, len(done) + len(tasks)):.0%}); {len(errors_only)} failed so far and will be retried")
+        if left:
+            print("calls still to make, by model: " + ", ".join(f"{k.split('/')[-1]} {v}" for k, v in sorted(left.items())))
+        inv = out_dir / "invocations.jsonl"
+        if inv.exists():
+            runs = {}
+            for r in load_records(inv):
+                runs.setdefault(r["invocation"], {}).update(r)
+            print("\nstarts and resumes of this run:")
+            for r in runs.values():
+                print(f"  {r['started_at']} -> {r.get('finished_at', 'did not finish cleanly (crash or kill)')}  "
+                      f"planned {r['calls_planned']} calls  spent ${r.get('spent', 0):.2f}  {r.get('stopped', '')}")
+        summarise(existing)
         return
 
-    if args.mode == "mcq":
-        questions = take(load_mcq(run["mcq_path"]))
-        raw_path, graded_path = run["mcq_raw_path"], run["mcq_graded_path"]
-    else:
-        questions = take(load_questions(run["questions_path"]))
-        raw_path, graded_path = run["raw_path"], run["graded_path"]
-
-    if args.mode == "council":
-        run_council(cfg, take(load_mcq(run["mcq_path"])), run, args, retriever)
-        return
-
-    Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
-    Path(graded_path).parent.mkdir(parents=True, exist_ok=True)
-
-    done = set()
-    if args.resume:
-        latest = {}
-        for r in load_done(graded_path):
-            latest[(r["id"], r["responder"])] = r
-        done = set(latest)
-        if args.redo_bad:
-            bad = {k for k, r in latest.items() if extract_letter(r.get("reply") or "") == "?"}
-            done -= bad
-            if bad:
-                print(f"redo-bad: re-running {len(bad)} ambiguous replies")
-        if done:
-            print(f"resume: {len(done)} completed results found, skipping them")
-
-    context_cache = {}
-
-    def get_context(question):
-        if not retriever:
-            return ""
-        if question in context_cache:
-            return context_cache[question]
-        try:
-            context = format_context(retriever.retrieve(question))
-        except Exception as e:
-            print(f"RAG retrieve failed for {question[:40]}..., continuing without context: {e}")
-            context = ""
-        context_cache[question] = context
-        return context
-
-    def work_esc(q, responder):
-        try:
-            reviewer = cfgmod.get_reviewer_for(cfg, responder["model"])
-            context = get_context(q["question"])
-            judge_cfg = cfgmod.get_judge(cfg)
-
-            t0 = time.perf_counter()
-            draft = ask(responder, prompts.responder_messages(q["question"], context))
-            t1 = time.perf_counter()
-            revised = ask(reviewer, prompts.reviewer_messages(q["question"], draft, context))
-            t2 = time.perf_counter()
-            judge_text = ask(judge_cfg, prompts.judge_messages(q["question"], q["reference_answer"], revised), json_mode=True)
-            t3 = time.perf_counter()
-            score, rationale = parse_judge(judge_text)
-            print(f"{q['id']} {responder['model'].rsplit('/', 1)[-1]}: {score:.2f}")
-
-            return {
-                "id": q["id"],
-                "category": q.get("category", ""),
-                "question": q["question"],
-                "reference_answer": q["reference_answer"],
-                "responder": responder["model"],
-                "reviewer": reviewer["model"],
-                "judge": judge_cfg["model"],
-                "draft": draft,
-                "final": revised,
-                "score": score,
-                "rationale": rationale,
-                "correct": int(score >= run.get("similarity_threshold", 0.5)),
-                "rag_enabled": int(bool(context)),
-                "context": context,
-                "latency_responder_s": round(t1 - t0, 2),
-                "latency_reviewer_s": round(t2 - t1, 2),
-                "latency_judge_s": round(t3 - t2, 2),
-                "latency_total_s": round(t3 - t0, 2),
-            }
-        except Exception as e:
-            print(f"FAILED {q['id']} {responder['model']}: {e}")
-            return {
-                "id": q["id"],
-                "category": q.get("category", ""),
-                "question": q["question"],
-                "reference_answer": q["reference_answer"],
-                "responder": responder["model"],
-                "reviewer": "",
-                "judge": "",
-                "draft": "",
-                "final": "",
-                "score": -1.0,
-                "rationale": f"ERROR: {e}",
-                "correct": 0,
-                "rag_enabled": 0,
-                "context": "",
-                "latency_responder_s": -1.0,
-                "latency_reviewer_s": -1.0,
-                "latency_judge_s": -1.0,
-                "latency_total_s": -1.0,
-            }
-
-    def work_mcq(q, responder):
-        try:
-            context = get_context(q["question"])
-            t0 = time.perf_counter()
-            reply = ask(responder, prompts.mcq_messages(q["question"], q["options"], context))
-            t1 = time.perf_counter()
-            pred = extract_letter(reply)
-            correct = int(pred == q["answer"])
-            print(f"{q['id']} {responder['model'].rsplit('/', 1)[-1]}: {pred} ({'+' if correct else '-'})")
-
-            return {
-                "id": q["id"],
-                "bank": q["bank"],
-                "module": q["module"],
-                "question": q["question"],
-                "answer": q["answer"],
-                "responder": responder["model"],
-                "reply": reply,
-                "pred": pred,
-                "correct": correct,
-                "rag_enabled": int(bool(context)),
-                "context": context,
-                "latency_total_s": round(t1 - t0, 2),
-            }
-        except Exception as e:
-            print(f"FAILED {q['id']} {responder['model']}: {e}")
-            return {
-                "id": q["id"],
-                "bank": q["bank"],
-                "module": q["module"],
-                "question": q["question"],
-                "answer": q["answer"],
-                "responder": responder["model"],
-                "reply": "",
-                "pred": "?",
-                "correct": 0,
-                "rag_enabled": 0,
-                "context": f"ERROR: {e}",
-                "latency_total_s": -1.0,
-            }
-
-    work = work_mcq if args.mode == "mcq" else work_esc
-    tasks = [(q, r) for q in questions for r in responders if (q["id"], r["model"]) not in done]
-    print(f"{args.mode}: {len(questions)} questions x {len(responders)} models = {len(tasks)} calls to run")
-
-    # Retrieve sequentially: the local Qdrant store is SQLite-backed and does not
-    # want eight concurrent readers, and each question is retrieved once anyway.
-    if retriever:
-        unique = {q["question"] for q, _ in tasks}
-        t_pre = time.perf_counter()
-        for question in unique:
-            get_context(question)
-        missing = sum(1 for v in context_cache.values() if not v)
-        print(
-            f"context: prefetched {len(unique)} questions in {time.perf_counter() - t_pre:.1f}s "
-            f"({missing} without context)"
-        )
-
-    import threading
-
-    lock = threading.Lock()
-    fresh_rows = []
-    fieldnames = None
-
-    t_start = time.perf_counter()
-    raw_mode = "a" if args.resume else "w"
-    with ThreadPoolExecutor(max_workers=8) as ex, open(raw_path, raw_mode, encoding="utf-8") as raw_file, open(
-        graded_path, raw_mode, newline="", encoding="utf-8"
-    ) as graded_file:
-        w = None
-        futures = [ex.submit(work, q, r) for q, r in tasks]
-        for fut in as_completed(futures):
-            rec = fut.result()
-            with lock:
-                if w is None:
-                    w = csv.DictWriter(graded_file, fieldnames=list(rec.keys()))
-                    if graded_file.tell() == 0:
-                        w.writeheader()
-                raw_file.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                raw_file.flush()
-                w.writerow(rec)
-                graded_file.flush()
-                fresh_rows.append(rec)
-    wall = time.perf_counter() - t_start
-
-    if retriever:
+    contexts, sources = {}, {}
+    if args.rag:
+        from retrieval import Retriever, format_context
+        retriever = Retriever(cfgmod.get_rag(cfg))
+        ctx_path = out_dir / "contexts.jsonl"
+        if ctx_path.exists():
+            for r in load_records(ctx_path):
+                contexts[r["id"]], sources[r["id"]] = r["context"], r["sources"]
+        # retrieve sequentially (the local Qdrant store does not want concurrent readers), once per question
+        todo = [q for q in questions if q["id"] not in contexts]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with ctx_path.open("a", encoding="utf-8") as f:
+            for q in todo:
+                hits = retriever.retrieve(q["question"])
+                contexts[q["id"]] = format_context(hits)
+                sources[q["id"]] = [{"source": h.get("source"), "chunk_id": h.get("chunk_id"),
+                                     "score": h.get("score"), "rrf": h.get("rrf")} for h in hits]
+                f.write(json.dumps({"id": q["id"], "context": contexts[q["id"]], "sources": sources[q["id"]]}) + "\n")
         retriever.close()
+        print(f"context: {len(contexts)} questions with retrieved passages")
 
-    all_rows = load_done(graded_path) if args.resume else fresh_rows
-    failed = sum(1 for r in fresh_rows if float(r["latency_total_s"]) < 0)
-    print(f"\n{len(fresh_rows)} new records ({failed} failed) in {wall/60:.1f} min; {len(all_rows)} total on disk")
-    if args.mode == "mcq":
-        by_model = {}
-        for r in all_rows:
-            by_model.setdefault(r["responder"], []).append(r)
-        print(f"{'model':28s} {'acc':>6s} {'n':>5s} {'median s':>9s}")
-        for model, rows in sorted(by_model.items()):
-            ok = sum(1 for r in rows if r["correct"] in ("1", 1))
-            lats = sorted(float(r["latency_total_s"]) for r in rows if float(r["latency_total_s"]) >= 0)
-            med = lats[len(lats) // 2] if lats else 0
-            print(f"  {model.rsplit('/', 1)[-1]:26s} {ok/len(rows):6.1%} {len(rows):5d} {med:8.1f}s")
-    else:
-        by_model = {}
-        for r in all_rows:
-            if float(r["latency_total_s"]) >= 0:
-                by_model.setdefault(r["responder"], []).append(float(r["latency_total_s"]))
-        for model, lats in sorted(by_model.items()):
-            lats.sort()
-            print(f"  {model.rsplit('/', 1)[-1]:24s} median {lats[len(lats)//2]:5.1f}s  max {max(lats):5.1f}s")
+    if args.dry_run:
+        if tasks:
+            m, q = tasks[0]
+            msgs = prompts.mcq_messages(q, image_dir, contexts.get(q["id"], ""))
+            for part in msgs[1]["content"]:
+                if part["type"] == "image_url":
+                    part["image_url"]["url"] = part["image_url"]["url"][:40] + "...(image)"
+            print(f"\nexample request for {m['slug']} on {q['id']}:")
+            print(json.dumps({"model": m["slug"], "provider": {"only": [m["host"]]}, "messages": msgs}, indent=1)[:4000])
+        missing = [f["file"] for q in questions for f in q["figures"] if not (image_dir / f["file"]).exists()]
+        print(f"\nmissing image files: {len(missing)} {missing[:5]}")
+        return
+
+    load_dotenv()
+    key = os.environ.get("OPENROUTER_API_KEY")
+    if not key:
+        sys.exit("OPENROUTER_API_KEY is not set (put it in .env)")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lock = threading.Lock()
+    stop = threading.Event()
+    stop_reason = []
+    spent = [0.0]
+
+    def job(task):
+        m, q = task
+        if stop.is_set():
+            return None
+        try:
+            rec = work(key, m, q, settings, image_dir, contexts.get(q["id"], ""), sources.get(q["id"]), args.tag)
+        except OutOfCredit as e:
+            stop.set(); stop_reason.append(f"out of credit: {e}")
+            return None
+        with lock:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n"); f.flush()
+            spent[0] += rec.get("cost") or 0
+            if args.max_spend and spent[0] >= args.max_spend and not stop.is_set():
+                stop.set(); stop_reason.append(f"max spend ${args.max_spend:.2f} reached")
+            status = rec.get("error", "")[:70] or f"{rec['pred']}/{rec['answer']} ${rec.get('cost') or 0:.4f} {rec['wall_s']}s"
+            print(f"[${spent[0]:8.2f}] {m['slug']:36s} {q['id']:18s} {status}", flush=True)
+        return rec
+
+    # Each model gets its own fixed number of parallel calls. All models run at
+    # the same time, a slow model cannot hold up a fast one, and every model
+    # sees the same load from us, which keeps response times comparable.
+    # A run started in the background (nohup ... &) ignores Ctrl+C, so a plain
+    # `kill <pid>` (SIGTERM) gets the same clean stop as Ctrl+C.
+    def _stop_signal(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGINT, _stop_signal)
+    signal.signal(signal.SIGTERM, _stop_signal)
+
+    lanes = settings["per_model_concurrency"]
+    inv_path = out_dir / "invocations.jsonl"
+    inv_id = now()
+    with inv_path.open("a", encoding="utf-8") as g:
+        g.write(json.dumps({"invocation": inv_id, "event": "start", "started_at": inv_id,
+                            "calls_planned": len(tasks), "already_done": len(done), "argv": sys.argv[1:],
+                            "settings": settings, "models": models, "rag": args.rag}) + "\n")
+    t0 = time.perf_counter()
+    with out_path.open("a", encoding="utf-8") as f:
+        pools = {m["slug"]: ThreadPoolExecutor(lanes, thread_name_prefix=m["slug"].split("/")[-1]) for m in models}
+        try:
+            futures = [pools[m["slug"]].submit(job, (m, q)) for m, q in tasks]
+            for fut in futures:
+                fut.result()
+        except KeyboardInterrupt:
+            # Ctrl+C: start nothing new, let calls already in progress finish and be saved
+            stop.set(); stop_reason.append("interrupted by user")
+            print("\nstopping: waiting for calls in progress to finish (Ctrl+C again to quit at once; "
+                  "those calls are then simply redone next time)", flush=True)
+        finally:
+            for p in pools.values():
+                p.shutdown(wait=True, cancel_futures=True)
+    with inv_path.open("a", encoding="utf-8") as g:
+        g.write(json.dumps({"invocation": inv_id, "event": "finish", "finished_at": now(),
+                            "spent": round(spent[0], 4), "stopped": "; ".join(stop_reason)}) + "\n")
+    print(f"\nfinished in {(time.perf_counter() - t0) / 60:.1f} min; spent ${spent[0]:.2f} in this invocation")
+    if stop_reason:
+        print("STOPPED EARLY: " + "; ".join(stop_reason) + " (re-run the same command to continue)")
+    summarise(load_records(out_path))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ venv/
 qdrant_data/
 corpus/
 reports/
+docs/
 mcq.csv
 mcq.json
 questions.csv
@@ -18,3 +19,5 @@ questions.json
 *.stdout
 *.stderr
 ~$*
+data/
+

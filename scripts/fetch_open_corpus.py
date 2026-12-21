@@ -19,6 +19,19 @@ from urllib import error, parse, request
 
 SEARCH = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 FULLTEXT = "https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+# PubMed Central at NCBI holds the same JATS full text. Used by default since
+# 2026-12-20, when Europe PMC's full-text service was failing (503s, 20-70 s per
+# article). Searching still goes through Europe PMC.
+NCBI_FULLTEXT = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id={num}&retmode=xml&tool=research-corpus-builder"
+# Guideline text from the society that publishes ACCSAP/CATHSAP (ACC) is kept out,
+# so the retrieval arm is not handed the source the questions were written from.
+# Found in the corpus built 2026-12-20; excluded by the user's decision.
+EXCLUDE = {
+    "PMC5477786": "2016 AHA/ACC guideline (lower extremity PAD)",
+    "PMC5479414": "2016 AHA/ACC guideline (lower extremity PAD), executive summary",
+}
+
+FULLTEXT_SOURCE = {"ncbi": "PubMed Central (NCBI E-utilities efetch)", "europepmc": "Europe PMC fullTextXML"}
 UA = "llm-council-rag/1.0 (research corpus builder)"
 
 TOPICS = {
@@ -84,6 +97,14 @@ def get(url, tries=4, timeout=60):
                 continue
             raise RuntimeError(f"{last} for {url}") from e
     raise RuntimeError(last)
+
+
+def fulltext(pmcid, source):
+    """JATS XML for one article. NCBI wraps it in <pmc-articleset>; the parsers
+    below search the whole tree, so both forms work."""
+    if source == "ncbi":
+        return get(NCBI_FULLTEXT.format(num=pmcid.upper().removeprefix("PMC")))
+    return get(FULLTEXT.format(pmcid=pmcid))
 
 
 def search(query, per_topic, year_from):
@@ -202,6 +223,8 @@ def main():
     ap.add_argument("--topics", default=None, help="comma-separated subset of topic slugs")
     ap.add_argument("--max-total", type=int, default=200)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--fulltext-source", choices=list(FULLTEXT_SOURCE), default="ncbi",
+                    help="where to download full text from (search always uses Europe PMC)")
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -214,7 +237,11 @@ def main():
     manifest_path = out / "_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
     articles = {a["pmcid"]: a for a in manifest.get("articles", [])}
-    seen = set(articles)
+    for pmcid, why in EXCLUDE.items():
+        if pmcid in articles:
+            Path(articles.pop(pmcid)["path"]).unlink(missing_ok=True)
+            print(f"removed {pmcid}: {why}")
+    seen = set(articles) | set(EXCLUDE)
 
     def save():
         for a in articles.values():
@@ -222,6 +249,9 @@ def main():
         payload = {
             "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "source": "Europe PMC, CC BY only",
+            "search": "Europe PMC REST search",
+            "fulltext_source": FULLTEXT_SOURCE[args.fulltext_source],
+            "excluded": EXCLUDE,
             "per_topic": args.per_topic,
             "year_from": args.year_from,
             "articles": sorted(articles.values(), key=lambda a: a["pmcid"]),
@@ -236,7 +266,7 @@ def main():
                 w.writerow(row)
 
     # A previous run may have written files and died before the manifest. Re-verify
-    # each one against Europe PMC so the manifest stays the licence record.
+    # each one against the full-text source so the manifest stays the licence record.
     orphans = [p for p in sorted(out.rglob("*.txt")) if p.stem not in seen]
     if orphans and not args.dry_run:
         print(f"recovering {len(orphans)} files already on disk")
@@ -244,7 +274,7 @@ def main():
         for path in orphans:
             pmcid = path.stem
             try:
-                raw = get(FULLTEXT.format(pmcid=pmcid))
+                raw = fulltext(pmcid, args.fulltext_source)
             except Exception as e:
                 print(f"  {pmcid}: recover failed: {e}")
                 continue
@@ -289,7 +319,7 @@ def main():
                 print(f"  {pmcid} {r.get('pubYear')} {r.get('title', '')[:90]}")
                 continue
             try:
-                raw = get(FULLTEXT.format(pmcid=pmcid))
+                raw = fulltext(pmcid, args.fulltext_source)
             except Exception as e:
                 print(f"  {pmcid}: full text failed: {e}")
                 continue

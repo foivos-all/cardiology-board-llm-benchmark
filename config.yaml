@@ -1,58 +1,49 @@
-defaults:
-  temperature: 0.0
-  max_tokens: 1024
+# Models and settings for the MCQ study.
 
-responders:
-  - model: openrouter/anthropic/claude-opus-5.5
-  - model: openrouter/anthropic/claude-sonnet-5.5
-  - model: openrouter/anthropic/claude-haiku-5.5
-  - model: openrouter/openai/gpt-6.1-sol
-  - model: openrouter/openai/gpt-6.1-terra
-  - model: openrouter/openai/gpt-6-luna
-  - model: openrouter/google/gemini-3.8-flash
-  - model: openrouter/google/gemini-3.5-flash-lite
+settings:
+  reasoning_effort: medium     # sent to every model; OpenRouter maps it per provider
+  max_tokens: 16000            # reasoning + answer; a reply cut off here is logged as truncated
+  per_model_concurrency: 8     # parallel calls per model, the same for every model (affects response times)
+  request_timeout_s: 900
+  max_attempts: 6              # per call, for rate limits, server errors and timeouts
+  data_collection: deny        # only hosts that do not train on or store prompts
 
-reviewers:
-  - model: openrouter/anthropic/claude-opus-5.5
-    max_tokens: 512
-  - model: openrouter/anthropic/claude-sonnet-5.5
-    max_tokens: 512
-  - model: openrouter/openai/gpt-6.1-sol
-    max_tokens: 512
-  - model: openrouter/openai/gpt-6.1-terra
-    max_tokens: 512
-
-reviewer_map:
-  openrouter/anthropic/claude-opus-5.5: openrouter/openai/gpt-6.1-sol
-  openrouter/anthropic/claude-sonnet-5.5: openrouter/openai/gpt-6.1-terra
-  openrouter/anthropic/claude-haiku-5.5: openrouter/openai/gpt-6.1-sol
-  openrouter/openai/gpt-6.1-sol: openrouter/anthropic/claude-opus-5.5
-  openrouter/openai/gpt-6.1-terra: openrouter/anthropic/claude-sonnet-5.5
-  openrouter/openai/gpt-6-luna: openrouter/anthropic/claude-sonnet-5.5
-  openrouter/google/gemini-3.8-flash: openrouter/openai/gpt-6.1-sol
-  openrouter/google/gemini-3.5-flash-lite: openrouter/openai/gpt-6.1-terra
-
-judge:
-  model: openrouter/x-ai/grok-4.7
-  temperature: 0.0
-  max_tokens: 512
-
-jev:
-  model: typesafe/jev-1.14
+# Each model is pinned to one host, with no fallback to other hosts.
+# host = OpenRouter endpoint tag, from /api/v1/models/<slug>/endpoints.
+models:
+  - {slug: anthropic/claude-fable-5.2,         host: anthropic}
+  - {slug: anthropic/claude-opus-5.5,          host: anthropic}
+  - {slug: anthropic/claude-sonnet-5.5,        host: anthropic}
+  - {slug: anthropic/claude-haiku-5.5,         host: anthropic}
+  - {slug: openai/gpt-6.3-astra,               host: openai}
+  - {slug: openai/gpt-6.2-sol,                 host: openai}
+  - {slug: openai/gpt-6.1-terra,               host: openai}
+  - {slug: openai/gpt-6-luna,                  host: openai}
+  - {slug: google/gemini-4-argon,              host: google-vertex/global}
+  - {slug: google/gemini-4-carbon,             host: google-vertex/global}
+  - {slug: google/gemini-4-neon,               host: google-vertex/global}
+  - {slug: google/gemini-helium,               host: google-vertex/global}
+  # DeepSeek V4.1 Flash: no host offers data_collection: deny, so it is allowed for
+  # this model only. Also needs the OpenRouter privacy setting "Allow paid
+  # endpoints that train on request data".
+  - {slug: deepseek/deepseek-v4.1-flash-1214,  host: deepseek, data_collection: allow}
+  - {slug: qwen/qwen4-35b-a3b,                 host: alibaba}
+  - {slug: moonshotai/kimi-k3.1-pro,           host: moonshotai/mxfp4}
+  - {slug: z-ai/glm-5.4,                       host: z-ai/fp8}
+  - {slug: minimax/minimax-m4,                 host: minimax}
+  - {slug: meta/muse-wonder,                   host: meta}
+  - {slug: meta/muse-spark-open,               host: together}
+  - {slug: meta/muse-ember-1.1,                host: meta}
+  - {slug: mistralai/mistral-large-4-0,        host: mistral/zdr}
+  - {slug: mistralai/mistral-5-flash,          host: mistral/zdr}
+  - {slug: mistralai/mistral-5-nano,           host: mistral/zdr}
 
 run:
-  questions_path: questions.csv
-  raw_path: outputs/raw.jsonl
-  graded_path: outputs/graded.csv
-  similarity_threshold: 0.5
   mcq_path: mcq.json
-  mcq_raw_path: outputs/mcq_raw.jsonl
-  mcq_graded_path: outputs/mcq_graded.csv
-  mcq_council_path: outputs/mcq_council.csv
-  mcq_jev_path: outputs/mcq_jev.csv
+  image_dir: data/images
+  out_dir: outputs              # results go to outputs/<run tag>/responses.jsonl
 
 rag:
-  enabled: false
   corpus_dir: corpus/open
   collection: open-guidelines
   chunk_size: 2000
